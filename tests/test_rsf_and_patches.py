@@ -60,7 +60,11 @@ class TestWayARsfAndPatches(unittest.TestCase):
 
         self.assertIn("ps:ps", services, "ps:ps MUST be present in ServiceAccessControl for 3DS TLS RNG")
         self.assertNotIn("am:net", services, "am:net MUST be absent from ServiceAccessControl")
-        self.assertNotRegex(text, r"\bam:net\b", "am:net must not appear anywhere in way_a.rsf")
+        self.assertTrue(
+            all(not svc.startswith("am:") for svc in services),
+            "no am:* Application Manager service may appear in ServiceAccessControl",
+        )
+        self.assertNotRegex(text, r"\bam:[A-Za-z0-9:_-]+", "no am:* service may appear in way_a.rsf")
         self.assertLessEqual(len(services), 34, f"3DS SAC allows at most 34 services, got {len(services)}")
         self.assertEqual(len(services), len(set(services)), "duplicate service in ServiceAccessControl")
         self.assertEqual(svcs.get("Backdoor"), 123, "Backdoor: 123 needed for dynarec cores")

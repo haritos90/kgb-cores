@@ -173,17 +173,8 @@ def decompress_blz(blob: bytes) -> bytes:
 
 
 def validate_sac_service_name(name: str, *, context: str = "ServiceAccessControl") -> None:
-    """Validate one SAC service name: 1..=8 printable non-space ASCII bytes, no '*', no 'am:net'."""
-    if not name or len(name) > 8:
-        raise ValueError(f"{context} entry length out of range 1..=8: {name!r}")
-    for ch in name:
-        code = ord(ch)
-        if not (0x21 <= code <= 0x7E):
-            raise ValueError(f"{context} entry contains invalid byte 0x{code:02x}: {name!r}")
-    if "*" in name:
-        raise ValueError(f"{context} contains forbidden wildcard '*': {name!r}")
-    if name == "am:net":
-        raise ValueError(f"{context} contains forbidden 'am:net' service")
+    """Validate one SAC service name: 1..=8 ASCII `[A-Za-z0-9:_-]` bytes, no '*', no 'am:*'."""
+    common.validate_sac_service_name(name, context=context)
 
 
 def extract_sac_services(exheader: bytes, base_offset: int) -> list[str]:
@@ -212,16 +203,16 @@ def extract_sac_services(exheader: bytes, base_offset: int) -> list[str]:
                     raise ValueError(
                         f"ExHeader ServiceAccessControl slot {idx} has non-NUL byte after NUL padding"
                     )
-                if not (0x21 <= b <= 0x7E):
+                if b == 0x2A:
+                    raise ValueError(
+                        f"ExHeader ServiceAccessControl slot {idx} contains forbidden wildcard '*'"
+                    )
+                if not common.is_valid_sac_byte(b):
                     raise ValueError(
                         f"ExHeader ServiceAccessControl slot {idx} contains invalid byte 0x{b:02x}"
                     )
                 chars.append(b)
         name = chars.decode("ascii")
-        if "*" in name:
-            raise ValueError(
-                f"ExHeader ServiceAccessControl slot {idx} contains forbidden wildcard '*': {name!r}"
-            )
         if name in seen_names:
             raise ValueError(f"ExHeader ServiceAccessControl contains duplicate entry {name!r}")
         seen_names.add(name)

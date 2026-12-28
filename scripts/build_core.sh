@@ -88,8 +88,8 @@ if ! grep -Eq '^[[:space:]]*-[[:space:]]*ps:ps([[:space:]]|#|$)' "$RSF_PATH"; th
   echo "error: RSF must include '- ps:ps' in ServiceAccessControl ($RSF_PATH)" >&2
   exit 1
 fi
-if grep -Eq '^[[:space:]]*-[[:space:]]*am:net([[:space:]]|#|$)' "$RSF_PATH"; then
-  echo "error: RSF must NOT include '- am:net' in ServiceAccessControl ($RSF_PATH)" >&2
+if grep -Eq '^[[:space:]]*-[[:space:]]*am:' "$RSF_PATH"; then
+  echo "error: RSF must NOT include any 'am:' service in ServiceAccessControl ($RSF_PATH)" >&2
   exit 1
 fi
 

@@ -188,16 +188,17 @@ class TestCoresMatrixAndBuildScript(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
 
         with tempfile.TemporaryDirectory() as tmp:
-            bad_rsf = Path(tmp) / "unsafe.rsf"
             orig = (ROOT / "templates" / "way_a.rsf").read_text(encoding="utf-8")
-            bad_rsf.write_text(orig.replace("- ps:ps\n", "- am:net\n"), encoding="utf-8")
-            res2 = subprocess.run(
-                ["bash", str(BUILD_SCRIPT), "--core", "gambatte", "--rsf", str(bad_rsf), "--dry-run"],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(res2.returncode, 0, "unsafe RSF must be rejected")
+            for bad_svc in ("am:net", "am:u", "am:sys"):
+                bad_rsf = Path(tmp) / f"unsafe_{bad_svc.replace(':', '_')}.rsf"
+                bad_rsf.write_text(orig.replace("- soc:U\n", f"- {bad_svc}\n"), encoding="utf-8")
+                res2 = subprocess.run(
+                    ["bash", str(BUILD_SCRIPT), "--core", "gambatte", "--rsf", str(bad_rsf), "--dry-run"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(res2.returncode, 0, f"unsafe RSF with {bad_svc} must be rejected")
 
 
 if __name__ == "__main__":

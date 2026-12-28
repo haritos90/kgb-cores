@@ -719,6 +719,100 @@ class TestKctContainerAndPacker(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "code_raw_size|exceeds"):
             mod.verify_kct_bytes(bytes(oversized_raw))
 
+    def test_sac_all_am_services_and_invalid_chars_rejected(self):
+        mod = load_pack_module()
+        valid, blz_code = self._make_valid_kct(mod)
+        rsf_orig = (ROOT / "templates" / "way_a.rsf").read_text(encoding="utf-8")
+
+        # Valid [A-Za-z0-9:_-] service names are accepted.
+        cxi_ok = build_synthetic_cxi(
+            build_synthetic_exheader(services=["APT:U", "dsp::DSP", "foo_bar", "ps:ps", "svc-1"]),
+            blz_code,
+        )
+        packed_ok = mod.pack_kct_bytes_from_image(
+            cxi_ok,
+            core="gambatte",
+            core_ver=2,
+            ra_rev=SAMPLE_RA_REV,
+            core_rev=SAMPLE_CORE_REV,
+            license_tag="GPL-2.0",
+            systems="gb,gbc",
+        )
+        info_ok = mod.verify_kct_bytes(packed_ok)
+        self.assertEqual(info_ok.meta["sac_services"], "APT:U,dsp::DSP,foo_bar,ps:ps,svc-1")
+
+        # All Application Manager (am:*) services must be rejected across packer, verifier, and RSF.
+        for am_svc in ("am:net", "am:u", "am:sys", "am:app"):
+            with self.subTest(am_service=am_svc):
+                with self.assertRaisesRegex(ValueError, "am:"):
+                    mod.validate_sac_service_name(am_svc)
+
+                cxi_am = build_synthetic_cxi(
+                    build_synthetic_exheader(services=["APT:U", "fs:USER", "ps:ps", am_svc]),
+                    blz_code,
+                )
+                with self.assertRaisesRegex(ValueError, "am:"):
+                    mod.pack_kct_bytes_from_image(
+                        cxi_am,
+                        core="gambatte",
+                        core_ver=2,
+                        ra_rev=SAMPLE_RA_REV,
+                        core_rev=SAMPLE_CORE_REV,
+                        license_tag="GPL-2.0",
+                        systems="gb,gbc",
+                    )
+
+                raw_slot = am_svc.encode("ascii").ljust(8, b"\x00")
+                forged = self._forge_kct(
+                    valid,
+                    exheader_mutator=lambda e, s=raw_slot: (
+                        e.__setitem__(slice(0x250 + 8 * 8, 0x250 + 9 * 8), s),
+                        e.__setitem__(slice(0x650 + 8 * 8, 0x650 + 9 * 8), s),
+                    ),
+                )
+                with self.assertRaisesRegex(ValueError, "am:"):
+                    mod.verify_kct_bytes(forged)
+
+                bad_rsf = rsf_orig.replace("- soc:U\n", f"- {am_svc}\n")
+                with self.assertRaisesRegex(ValueError, "am:"):
+                    mod.common.validate_hardened_rsf_text(bad_rsf, f"rsf-{am_svc}")
+
+        # Characters outside ASCII [A-Za-z0-9:_-] must be rejected in packer, verifier, and RSF.
+        for bad_svc in ("am/u", "ps$ps", "fs.USER", "ptm+u", "a!b"):
+            with self.subTest(invalid_sac=bad_svc):
+                with self.assertRaisesRegex(ValueError, "invalid byte|character"):
+                    mod.validate_sac_service_name(bad_svc)
+
+                cxi_bad = build_synthetic_cxi(
+                    build_synthetic_exheader(services=["APT:U", "fs:USER", "ps:ps", bad_svc]),
+                    blz_code,
+                )
+                with self.assertRaisesRegex(ValueError, "invalid byte|character"):
+                    mod.pack_kct_bytes_from_image(
+                        cxi_bad,
+                        core="gambatte",
+                        core_ver=2,
+                        ra_rev=SAMPLE_RA_REV,
+                        core_rev=SAMPLE_CORE_REV,
+                        license_tag="GPL-2.0",
+                        systems="gb,gbc",
+                    )
+
+                raw_slot = bad_svc.encode("ascii").ljust(8, b"\x00")
+                forged = self._forge_kct(
+                    valid,
+                    exheader_mutator=lambda e, s=raw_slot: (
+                        e.__setitem__(slice(0x250 + 8 * 8, 0x250 + 9 * 8), s),
+                        e.__setitem__(slice(0x650 + 8 * 8, 0x650 + 9 * 8), s),
+                    ),
+                )
+                with self.assertRaisesRegex(ValueError, "invalid byte|character"):
+                    mod.verify_kct_bytes(forged)
+
+                bad_rsf = rsf_orig.replace("- soc:U\n", f"- {bad_svc}\n")
+                with self.assertRaisesRegex(ValueError, "invalid byte|character"):
+                    mod.common.validate_hardened_rsf_text(bad_rsf, f"rsf-{bad_svc}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

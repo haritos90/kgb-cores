@@ -6,7 +6,7 @@ This document defines the byte-level layout of `.kct` (KGB Core Template) files 
 
 - **Zero on-console BLZ compression**: Host CI runs `makerom` once per core with `EnableCompress: true`, extracting the pre-BLZ-compressed `.code` payload and hardened 2 KiB ExHeader into `<core>.kct` (~3.0 MiB for Gambatte).
 - **Sub-512 KiB peak RAM on 3DS**: KGB reads the 96-byte header, <= 4 KiB metadata, and 2 KiB ExHeader into RAM, patches only per-game Title ID and Process Name fields, and streams `.code` directly from `.kct` in 128 KiB chunks in two passes into `AM_StartCiaInstall` or `AM_StartCiaInstallOverwrite`.
-- **Fail-closed integrity and kernel hardening**: Both packer and verifier reject any container whose SHA-256 digests mismatch, whose BLZ stream fails decompression, whose ExHeader lacks `CompressExefsCode` or `SDApplication`, whose ExHeader sets `NOT_USE_ROMFS`, whose ExHeader lacks `ps:ps`, or whose ServiceAccessControl table contains `am:net`, any `*` wildcard, duplicates, empty-slot gaps, or malformed slot bytes.
+- **Fail-closed integrity and kernel hardening**: Both packer and verifier reject any container whose SHA-256 digests mismatch, whose BLZ stream fails decompression, whose ExHeader lacks `CompressExefsCode` or `SDApplication`, whose ExHeader sets `NOT_USE_ROMFS`, whose ExHeader lacks `ps:ps`, or whose ServiceAccessControl table contains any `am:` Application Manager service (`am:net`, `am:u`, `am:sys`, `am:app`, etc.), any `*` wildcard, duplicates, empty-slot gaps, bytes outside ASCII `[A-Za-z0-9:_-]`, or malformed slot padding.
 
 ## KCT1 file layout
 
@@ -71,13 +71,13 @@ Every `KCT1` template stores `2048` (`0x800`) bytes (`0x000..0x400` SCI+ACI plus
 | `0x1C8..0x1D0` | 8 | Jump ID | All `0x00` | Write 64-bit little-endian game Title ID |
 | `0x200..0x208` | 8 | ACI Program ID | All `0x00` | Write 64-bit little-endian game Title ID |
 | `0x24F` | 1 | ACI Storage OtherAttributes | Bit `0x01` (`NOT_USE_ROMFS`) clear (`0`) | Preserve byte-for-byte (RomFS `/path.txt` required) |
-| `0x250..0x360` | 272 | ACI ServiceAccessControl | Hardened contiguous service list (`ps:ps` present, no `am:net`, no `*` wildcards, no duplicates) | Preserve byte-for-byte |
+| `0x250..0x360` | 272 | ACI ServiceAccessControl | Hardened contiguous service list (`ps:ps` present, no `am:` services, ASCII `[A-Za-z0-9:_-]` only, no `*` wildcards, no duplicates) | Preserve byte-for-byte |
 | `0x400..0x600` | 512 | AccessDesc Signature & Pubkey | All `0x00` | Preserve `0x00` (unsigned homebrew on CFW) |
 | `0x600..0x608` | 8 | AccessDesc Program ID | All `0x00` | Write 64-bit little-endian game Title ID |
 | `0x64F` | 1 | AccessDesc Storage OtherAttributes | Bit `0x01` (`NOT_USE_ROMFS`) clear (`0`) | Preserve byte-for-byte (RomFS `/path.txt` required) |
-| `0x650..0x760` | 272 | AccessDesc ServiceAccessControl | Identical sorted service list to ACI (`ps:ps` present, no `am:net`, no `*` wildcards, no duplicates) | Preserve byte-for-byte |
+| `0x650..0x760` | 272 | AccessDesc ServiceAccessControl | Identical sorted service list to ACI (`ps:ps` present, no `am:` services, ASCII `[A-Za-z0-9:_-]` only, no `*` wildcards, no duplicates) | Preserve byte-for-byte |
 
-Each 8-byte `ServiceAccessControl` slot must either be all-zero or consist solely of printable non-space ASCII bytes (`0x21..=0x7E`) followed only by NUL (`0x00`) padding, with no non-empty slot appearing after an all-zero slot, no duplicate service names, and no `*` prefix wildcards.
+Each 8-byte `ServiceAccessControl` slot must either be all-zero or consist solely of ASCII `[A-Za-z0-9:_-]` bytes followed only by NUL (`0x00`) padding, with no non-empty slot appearing after an all-zero slot, no duplicate service names, no `am:` Application Manager services, and no `*` prefix wildcards.
 
 ## On-console streaming CIA assembly (< 512 KiB peak RAM)
 

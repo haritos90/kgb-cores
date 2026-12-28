@@ -16,6 +16,29 @@ SYSTEMS_RE = re.compile(r"^[a-z0-9]+(?:,[a-z0-9]+)*$")
 ALLOWED_LICENSES = frozenset(
     {"GPL-2.0", "GPL-3.0", "LGPL-2.1", "MIT", "Zlib", "Non-commercial", "MAME"}
 )
+SAC_ALLOWED_BYTES = frozenset(
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789:_-"
+)
+FORBIDDEN_SAC_PREFIX = "am:"
+
+
+def is_valid_sac_byte(byte: int) -> bool:
+    """Whether `byte` is an allowed ASCII ServiceAccessControl character `[A-Za-z0-9:_-]`."""
+    return byte in SAC_ALLOWED_BYTES
+
+
+def validate_sac_service_name(name: str, *, context: str = "ServiceAccessControl") -> None:
+    """Validate one SAC service name: 1..=8 ASCII `[A-Za-z0-9:_-]` bytes, no '*', no 'am:*'."""
+    if not name or len(name) > 8:
+        raise ValueError(f"{context} entry length out of range 1..=8: {name!r}")
+    if "*" in name:
+        raise ValueError(f"{context} contains forbidden wildcard '*': {name!r}")
+    for ch in name:
+        code = ord(ch)
+        if not is_valid_sac_byte(code):
+            raise ValueError(f"{context} entry contains invalid byte 0x{code:02x}: {name!r}")
+    if name.startswith(FORBIDDEN_SAC_PREFIX):
+        raise ValueError(f"{context} contains forbidden 'am:' service: {name!r}")
 
 
 def load_sibling(caller_file: str, name: str):
@@ -79,7 +102,7 @@ def load_cores_map(cores_tsv: Path) -> dict[str, dict[str, str]]:
 
 
 def validate_hardened_rsf_text(text: str, source_name: str = "RSF") -> None:
-    """Enforce RSF safety invariants: EnableCompress, UseOnSD, ps:ps present, no am:net or wildcards."""
+    """Enforce RSF safety invariants: EnableCompress, UseOnSD, ps:ps present, no am:* or invalid SAC."""
     if not re.search(r"^\s*EnableCompress\s*:\s*true(?:\s|#|$)", text, re.MULTILINE):
         raise ValueError(f"{source_name}: EnableCompress must be true")
     if not re.search(r"^\s*UseOnSD\s*:\s*true(?:\s|#|$)", text, re.MULTILINE):
@@ -102,12 +125,7 @@ def validate_hardened_rsf_text(text: str, source_name: str = "RSF") -> None:
         if in_sac:
             if stripped.startswith("-") and indent >= sac_indent:
                 svc = stripped[1:].strip()
-                if "*" in svc:
-                    raise ValueError(
-                        f"{source_name}: ServiceAccessControl contains forbidden wildcard '*': {svc!r}"
-                    )
-                if svc == "am:net":
-                    raise ValueError(f"{source_name}: ServiceAccessControl must exclude '- am:net'")
+                validate_sac_service_name(svc, context=f"{source_name}: ServiceAccessControl")
                 if svc in seen:
                     raise ValueError(f"{source_name}: duplicate ServiceAccessControl entry: {svc!r}")
                 seen.add(svc)
