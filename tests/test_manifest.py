@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Unit, determinism, and validation/rejection tests for build_manifest.py."""
+
+import importlib.util
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MANIFEST_SCRIPT = ROOT / "scripts" / "build_manifest.py"
+CORES_TSV = ROOT / "cores.tsv"
+PATCHES_DIR = ROOT / "patches" / "retroarch"
+
+SAMPLE_RA_REV = "25c29457b6d21076e1c79d9b3b07d63945a24301"
+GAMBATTE_REV = "c0d68b5558324305da54bd5d1a31af66c4b0bf5a"
+SNES_REV = "1111111111111111111111111111111111111111"
+
+
+def load_test_kct_helpers():
+    path = ROOT / "tests" / "test_kct.py"
+    spec = importlib.util.spec_from_file_location("tests.test_kct_helpers", path)
+    if spec is None or spec.loader is None:
+        raise AssertionError(f"cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["tests.test_kct_helpers"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def load_pack_module():
+    path = ROOT / "scripts" / "pack_kct.py"
+    spec = importlib.util.spec_from_file_location("scripts.pack_kct", path)
+    if spec is None or spec.loader is None:
+        raise AssertionError(f"cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["scripts.pack_kct"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestBuildManifest(unittest.TestCase):
+    def _make_sample_kct(
+        self,
+        *,
+        core: str,
+        core_ver: int,
+        ra_rev: str,
+        core_rev: str,
+        license_tag: str,
+        systems: str,
+        flags_extra: int = 0,
+    ) -> bytes:
+        kct_helpers = load_test_kct_helpers()
+        pack = load_pack_module()
+        raw_code = b"\x00\x00\xa0\xe1" * 1024
+        blz_code = kct_helpers.encode_blz_simple(raw_code)
+        cxi = kct_helpers.build_synthetic_cxi(kct_helpers.build_synthetic_exheader(), blz_code)
+        return pack.pack_kct_bytes_from_image(
+            cxi,
+            core=core,
+            core_ver=core_ver,
+            ra_rev=ra_rev,
+            core_rev=core_rev,
+            license_tag=license_tag,
+            systems=systems,
+            flags_extra=flags_extra,
+        )
+
+    def test_manifest_builds_deterministically_with_multiple_cores(self):
+        self.assertTrue(MANIFEST_SCRIPT.is_file(), "scripts/build_manifest.py missing")
+        pack = load_pack_module()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            kct_dir = tmp_dir / "kct"
+            kct_dir.mkdir()
+
+            (kct_dir / "gambatte.kct").write_bytes(
+                self._make_sample_kct(
+                    core="gambatte",
+                    core_ver=2,
+                    ra_rev=SAMPLE_RA_REV,
+                    core_rev=GAMBATTE_REV,
+                    license_tag="GPL-2.0",
+                    systems="gb,gbc",
+                    flags_extra=0,
+                )
+            )
+            (kct_dir / "snes9x2010.kct").write_bytes(
+                self._make_sample_kct(
+                    core="snes9x2010",
+                    core_ver=1,
+                    ra_rev=SAMPLE_RA_REV,
+                    core_rev=SNES_REV,
+                    license_tag="Non-commercial",
+                    systems="snes",
+                    flags_extra=pack.FLAG_NEW_3DS_ONLY,
+                )
+            )
+
+            out_a = tmp_dir / "index_a.tsv"
+            out_b = tmp_dir / "index_b.tsv"
+            env = dict(os.environ)
+            env["SOURCE_DATE_EPOCH"] = "1700000000"
+
+            for out_path in (out_a, out_b):
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-B",
+                        str(MANIFEST_SCRIPT),
+                        "--kct-dir",
+                        str(kct_dir),
+                        "--cores-tsv",
+                        str(CORES_TSV),
+                        "--patches-dir",
+                        str(PATCHES_DIR),
+                        "--ra-rev",
+                        SAMPLE_RA_REV,
+                        "--out",
+                        str(out_path),
+                    ],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                self.assertEqual(res.returncode, 0, f"build_manifest failed:\n{res.stderr}\n{res.stdout}")
+
+            text_a = out_a.read_bytes()
+            text_b = out_b.read_bytes()
+            self.assertEqual(text_a, text_b, "cores.index.tsv must be byte-for-byte deterministic")
+
+            lines = text_a.decode("utf-8").splitlines()
+            self.assertEqual(
+                lines[0],
+                "kind\tkey\tsha256\traw_bytes\tpacked_bytes\tcore_ver\tflags\textra",
+            )
+            self.assertEqual(lines[1], "meta\tschema_version\t1\t0\t0\t0\t0\t")
+            self.assertEqual(lines[2], "meta\tsigned_at\t1700000000\t0\t0\t0\t0\t")
+            self.assertTrue(lines[3].startswith(f"meta\tra_rev\t{SAMPLE_RA_REV}\t0\t0\t0\t0\tpatches="))
+
+            core_rows = [ln.split("\t") for ln in lines[4:]]
+            self.assertEqual([r[1] for r in core_rows], ["gambatte", "snes9x2010"])
+            self.assertEqual(core_rows[0][5], "2")
+            self.assertEqual(core_rows[0][6], "0x0011")
+            self.assertIn("license=GPL-2.0;o3ds_ok=1;systems=gb,gbc", core_rows[0][7])
+            self.assertEqual(core_rows[1][5], "1")
+            self.assertEqual(core_rows[1][6], "0x0013")
+            self.assertIn("license=Non-commercial;o3ds_ok=0;systems=snes", core_rows[1][7])
+
+    def test_manifest_rejects_corrupt_or_mismatched_kct(self):
+        self.assertTrue(MANIFEST_SCRIPT.is_file(), "scripts/build_manifest.py missing")
+
+        valid_gb = self._make_sample_kct(
+            core="gambatte",
+            core_ver=2,
+            ra_rev=SAMPLE_RA_REV,
+            core_rev=GAMBATTE_REV,
+            license_tag="GPL-2.0",
+            systems="gb,gbc",
+        )
+
+        # 1. Empty kct-dir rejected
+        with tempfile.TemporaryDirectory() as tmp:
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(MANIFEST_SCRIPT),
+                    "--kct-dir",
+                    tmp,
+                    "--cores-tsv",
+                    str(CORES_TSV),
+                    "--ra-rev",
+                    SAMPLE_RA_REV,
+                    "--signed-at",
+                    "1700000000",
+                    "--out",
+                    str(Path(tmp) / "out.tsv"),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+
+        # 2. Corrupted KCT byte rejected
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = bytearray(valid_gb)
+            bad[-1] ^= 0xFF
+            (Path(tmp) / "gambatte.kct").write_bytes(bytes(bad))
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(MANIFEST_SCRIPT),
+                    "--kct-dir",
+                    tmp,
+                    "--cores-tsv",
+                    str(CORES_TSV),
+                    "--ra-rev",
+                    SAMPLE_RA_REV,
+                    "--signed-at",
+                    "1700000000",
+                    "--out",
+                    str(Path(tmp) / "out.tsv"),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+
+        # 3. Mismatched filename vs internal core metadata rejected
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "fceumm.kct").write_bytes(valid_gb)
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(MANIFEST_SCRIPT),
+                    "--kct-dir",
+                    tmp,
+                    "--cores-tsv",
+                    str(CORES_TSV),
+                    "--ra-rev",
+                    SAMPLE_RA_REV,
+                    "--signed-at",
+                    "1700000000",
+                    "--out",
+                    str(Path(tmp) / "out.tsv"),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+
+        # 4. Mismatched NEW_3DS_ONLY vs o3ds_ok=0 rejected (snes9x2010 missing NEW_3DS_ONLY)
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_snes = self._make_sample_kct(
+                core="snes9x2010",
+                core_ver=1,
+                ra_rev=SAMPLE_RA_REV,
+                core_rev=SNES_REV,
+                license_tag="Non-commercial",
+                systems="snes",
+                flags_extra=0,  # missing FLAG_NEW_3DS_ONLY!
+            )
+            (Path(tmp) / "snes9x2010.kct").write_bytes(bad_snes)
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(MANIFEST_SCRIPT),
+                    "--kct-dir",
+                    tmp,
+                    "--cores-tsv",
+                    str(CORES_TSV),
+                    "--ra-rev",
+                    SAMPLE_RA_REV,
+                    "--signed-at",
+                    "1700000000",
+                    "--out",
+                    str(Path(tmp) / "out.tsv"),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
