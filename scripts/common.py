@@ -1,0 +1,114 @@
+"""Shared deterministic hashing, TSV loading, RSF validation, and module helpers."""
+
+import hashlib
+import importlib.util
+import re
+import sys
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+
+COMMIT40_RE = re.compile(r"^[0-9a-f]{40}$")
+COMMIT_SHORT_OR_FULL_RE = re.compile(r"^[0-9a-f]{7,40}$")
+CORE_KEY_RE = re.compile(r"^[a-z0-9_]+$")
+SYSTEMS_RE = re.compile(r"^[a-z0-9]+(?:,[a-z0-9]+)*$")
+
+ALLOWED_LICENSES = frozenset(
+    {"GPL-2.0", "GPL-3.0", "LGPL-2.1", "MIT", "Zlib", "Non-commercial", "MAME"}
+)
+
+
+def load_sibling(caller_file: str, name: str):
+    """Load a sibling module cleanly even under `python3 -I` isolated mode."""
+    mod_name = f"scripts.{name}"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    path = Path(caller_file).resolve().with_name(f"{name}.py")
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load sibling module {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_digest(data: bytes) -> bytes:
+    return hashlib.sha256(data).digest()
+
+
+def write_bytes_atomic(path: Path, data: bytes) -> None:
+    """Create parent folders and atomically replace target file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_bytes(data)
+    tmp.replace(path)
+
+
+def read_tsv_dicts(path: Path) -> tuple[list[str], list[dict[str, str]]]:
+    """Read a UTF-8 TSV file strictly verifying column counts."""
+    raw = path.read_text(encoding="utf-8")
+    if not raw:
+        raise ValueError(f"empty TSV file: {path}")
+    lines = raw.splitlines()
+    header = lines[0].split("\t")
+    rows = []
+    for lineno, line in enumerate(lines[1:], start=2):
+        cols = line.split("\t")
+        if len(cols) != len(header):
+            raise ValueError(f"{path}:{lineno}: expected {len(header)} columns, got {len(cols)}")
+        rows.append(dict(zip(header, cols)))
+    return header, rows
+
+
+def load_cores_map(cores_tsv: Path) -> dict[str, dict[str, str]]:
+    """Load cores.tsv keyed by canonical core identifier."""
+    _, rows = read_tsv_dicts(cores_tsv)
+    by_core: dict[str, dict[str, str]] = {}
+    for row in rows:
+        core = row["core"]
+        if core in by_core:
+            raise ValueError(f"duplicate core in {cores_tsv}: {core}")
+        by_core[core] = row
+    return by_core
+
+
+def validate_hardened_rsf_text(text: str, source_name: str = "RSF") -> None:
+    """Enforce Way A RSF safety invariants: EnableCompress=true, ps:ps present, am:net absent."""
+    if not re.search(r"^\s*EnableCompress\s*:\s*true(?:\s|#|$)", text, re.MULTILINE):
+        raise ValueError(f"{source_name}: EnableCompress must be true")
+    if not re.search(r"^\s*-\s*ps:ps(?:\s|#|$)", text, re.MULTILINE):
+        raise ValueError(f"{source_name}: ServiceAccessControl must include '- ps:ps'")
+    if re.search(r"^\s*-\s*am:net(?:\s|#|$)", text, re.MULTILINE):
+        raise ValueError(f"{source_name}: ServiceAccessControl must exclude '- am:net'")
+
+
+def hash_patch_series(patches_dir: Path) -> str:
+    """Compute a deterministic SHA-256 over BASE_COMMIT, series, and all listed patches."""
+    base_file = patches_dir / "BASE_COMMIT"
+    series_file = patches_dir / "series"
+    if not base_file.is_file() or not series_file.is_file():
+        raise ValueError(f"{patches_dir}: missing BASE_COMMIT or series")
+    h = hashlib.sha256()
+    base = base_file.read_text(encoding="utf-8").strip()
+    h.update(f"BASE_COMMIT={base}\n".encode("ascii"))
+    listed = [
+        line.strip()
+        for line in series_file.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    if not listed:
+        raise ValueError(f"{series_file}: patch series is empty")
+    for name in listed:
+        p = patches_dir / name
+        if not p.is_file():
+            raise ValueError(f"{patches_dir}: listed patch missing: {name}")
+        blob = p.read_bytes()
+        h.update(f"PATCH={name} LEN={len(blob)}\n".encode())
+        h.update(blob)
+    return h.hexdigest()
