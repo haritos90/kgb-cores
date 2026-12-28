@@ -1,0 +1,15 @@
+core	display_name	systems	upstream_repo	core_rev	core_makefile	core_make_flags	system_mode	system_mode_ext	ctr_flags	license	o3ds_ok	n3ds_ok	ra_supported	core_ver
+gambatte	Gambatte	gb,gbc	https://github.com/libretro/gambatte-libretro	c0d68b5558324305da54bd5d1a31af66c4b0bf5a	Makefile.libretro	platform=ctr	64MB	124MB	-	GPL-2.0	1	1	1	2
+fceumm	FCEUmm	nes,fds	https://github.com/libretro/libretro-fceumm	unpinned	Makefile.libretro	platform=ctr	64MB	124MB	-	GPL-2.0	1	1	1	1
+quicknes	QuickNES	nes	https://github.com/libretro/QuickNES_Core	unpinned	Makefile	platform=ctr	64MB	124MB	-	LGPL-2.1	1	1	1	1
+snes9x2010	Snes9x 2010	snes	https://github.com/libretro/snes9x2010	unpinned	Makefile.libretro	platform=ctr	64MB	124MB	-	Non-commercial	0	1	1	1
+genesis_plus_gx	Genesis Plus GX	md,sms,gg,sg,megacd	https://github.com/libretro/Genesis-Plus-GX	unpinned	Makefile.libretro	platform=ctr	64MB	124MB	-	Non-commercial	0	1	1	1
+picodrive	PicoDrive	md,sms,gg,sg,megacd,32x,pico	https://github.com/libretro/picodrive	unpinned	Makefile.libretro	platform=ctr	64MB	124MB	APP_USE_SVCHAX=1	MAME	1	1	1	1
+mednafen_pce_fast	Beetle PCE FAST	pce,pcecd	https://github.com/libretro/beetle-pce-fast-libretro	unpinned	Makefile	platform=ctr	64MB	124MB	-	GPL-2.0	0	1	1	1
+pcsx_rearmed	PCSX ReARMed	psx	https://github.com/libretro/pcsx_rearmed	unpinned	Makefile.libretro	platform=ctr	64MB	124MB	APP_USE_SVCHAX=1	GPL-2.0	0	1	1	1
+mednafen_ngp	Beetle NeoPop	ngp,ngpc	https://github.com/libretro/beetle-ngp-libretro	unpinned	Makefile	platform=ctr	64MB	124MB	-	GPL-2.0	1	1	1	1
+mednafen_wswan	Beetle WonderSwan	ws,wsc	https://github.com/libretro/beetle-wswan-libretro	unpinned	Makefile	platform=ctr	64MB	124MB	-	GPL-2.0	1	1	1	1
+stella2014	Stella 2014	a2600	https://github.com/libretro/stella2014-libretro	unpinned	Makefile	platform=ctr	64MB	124MB	-	GPL-2.0	1	1	1	1
+prosystem	ProSystem	a7800	https://github.com/libretro/prosystem-libretro	unpinned	Makefile	platform=ctr	64MB	124MB	-	GPL-2.0	1	1	1	1
+handy	Handy	lynx	https://github.com/libretro/libretro-handy	unpinned	Makefile	platform=ctr	64MB	124MB	-	Zlib	1	1	1	1
+fbneo	FinalBurn Neo	arcade	https://github.com/libretro/FBNeo	unpinned	src/burner/libretro/Makefile	platform=ctr	64MB	124MB	-	Non-commercial	0	1	1	1
