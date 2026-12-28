@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+out/
+build/
+work/
+.ruff_cache/
+*.kct
+*.cia
+*.cxi
+*.elf
+*.a
+*.o
