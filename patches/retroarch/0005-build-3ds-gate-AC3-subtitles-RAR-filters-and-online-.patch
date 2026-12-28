@@ -1,0 +1,210 @@
+From 97851bb7f467119e13afda2b41ba6ae5b1da84ac Mon Sep 17 00:00:00 2001
+From: KGB Project <noreply@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:08:45 +0100
+Subject: [PATCH 5/5] build(3ds): gate AC3, subtitles, RAR, filters, and online
+ updater
+
+Allow 3DS single-title builds to prune unused media codecs (AC3, LPCM, DTS), subtitle parsers, RAR archive decoding, built-in filters, and the Online Updater / Core Updater macros via make flags while preserving defaults and -O3 optimization for standard builds.
+---
+ Makefile.common            | 35 +++++++++++++++++++++++++++--------
+ Makefile.ctr               | 19 +++++++++++++++++--
+ gfx/gfx_media_subtitle.h   | 24 ++++++++++++++++++++++++
+ menu/menu_media_controls.c |  6 ++++++
+ 4 files changed, 74 insertions(+), 10 deletions(-)
+
+diff --git a/Makefile.common b/Makefile.common
+index 77a7ed6..1071e1b 100644
+--- a/Makefile.common
++++ b/Makefile.common
+@@ -967,20 +967,31 @@ endif
+ # audio_transfer (an .ac3 file in the mixer); the encoder and the
+ # framing carry a wider layout to a device that decodes Dolby Digital
+ # but takes stereo PCM only (WASAPI exclusive mode, and WDM-KS).
++HAVE_RAC3 ?= 1
++ifeq ($(HAVE_RAC3), 1)
+ DEFINES += -DHAVE_RAC3
+ OBJ += $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_frame.o \
+        $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_decode.o \
+        $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_encode.o \
+        $(LIBRETRO_COMM_DIR)/formats/iec61937/iec61937.o
++endif
+ 
+ # Linear PCM, and the DTS frame layer. Neither has a dependency and
+ # both are small, so they are in wherever rac3 is: LPCM is what a disc
+ # carries when nothing was compressed, and rdts is what carries a DTS
+ # stream to a decoder that is not this one - the bursts iec61937
+ # already frames.
+-DEFINES += -DHAVE_RLPCM -DHAVE_RDTS
+-OBJ += $(LIBRETRO_COMM_DIR)/formats/lpcm/rlpcm.o \
+-       $(LIBRETRO_COMM_DIR)/formats/dts/rdts.o
++HAVE_RLPCM ?= 1
++ifeq ($(HAVE_RLPCM), 1)
++DEFINES += -DHAVE_RLPCM
++OBJ += $(LIBRETRO_COMM_DIR)/formats/lpcm/rlpcm.o
++endif
++
++HAVE_RDTS ?= 1
++ifeq ($(HAVE_RDTS), 1)
++DEFINES += -DHAVE_RDTS
++OBJ += $(LIBRETRO_COMM_DIR)/formats/dts/rdts.o
++endif
+ 
+ # The larger GPL core decoder/codebooks are optional on small-memory targets.
+ ifeq ($(HAVE_RDTS_DECODER), 1)
+@@ -1136,16 +1147,12 @@ ifeq ($(HAVE_LAKKA_SWITCH), 1)
+    OBJ += os/lakka/reboot2payload/reboot2payload.o
+ endif
+ 
++HAVE_SUBTITLES ?= 1
+ ifeq ($(HAVE_MENU_COMMON), 1)
+    OBJ += menu/menu_setting.o \
+           menu/menu_driver.o \
+           menu/menu_timedate.o \
+           menu/menu_media_controls.o \
+-          gfx/gfx_media_subtitle.o \
+-          tasks/task_subtitle.o \
+-          $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_ass.o \
+-          $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_srt.o \
+-          $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_vtt.o \
+           menu/menu_media_browser.o \
+           menu/menu_str.o \
+           menu/cbs/menu_cbs_ok.o \
+@@ -1166,6 +1173,15 @@ ifeq ($(HAVE_MENU_COMMON), 1)
+           menu/menu_displaylist.o \
+           menu/menu_dirwalk.o \
+           menu/menu_contentless_cores.o
++   ifeq ($(HAVE_SUBTITLES), 1)
++      OBJ += gfx/gfx_media_subtitle.o \
++             tasks/task_subtitle.o \
++             $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_ass.o \
++             $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_srt.o \
++             $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_vtt.o
++   else
++      DEFINES += -DDISABLE_SUBTITLES
++   endif
+ endif
+ 
+ ifeq ($(HAVE_GFX_WIDGETS), 1)
+@@ -2358,6 +2374,9 @@ ifeq ($(HAVE_7ZIP),1)
+ endif
+ 
+ # The built-in RAR reader: no dependency, on unless configured off.
++ifeq ($(HAVE_RAR),0)
++   HAVE_RRAR = 0
++endif
+ HAVE_RRAR ?= 1
+ ifeq ($(HAVE_RRAR),1)
+    DEFINES += -DHAVE_RRAR
+diff --git a/Makefile.ctr b/Makefile.ctr
+index 397b76e..de4459b 100644
+--- a/Makefile.ctr
++++ b/Makefile.ctr
+@@ -13,6 +13,10 @@ LIBCTRU_NO_DEPRECATION  = 1
+ USE_CTRULIB_2 ?= $(if $(shell grep -sl gspPresentBuffer $(or $(CTRULIB),$(DEVKITPRO)/libctru)/include/3ds/services/gspgpu.h),1,0)
+ LOAD_WITHOUT_CORE_INFO ?= 0
+ KGB_SINGLE_TITLE       ?= 0
++HAVE_FILTERS_BUILTIN   ?= 1
++HAVE_ONLINE_UPDATER    ?= 1
++HAVE_UPDATE_CORES      ?= 1
++HAVE_UPDATE_CORE_INFO  ?= 1
+ 
+ APP_TITLE            = RetroArch 3DS
+ APP_DESCRIPTION      = RetroArch 3DS
+@@ -211,8 +215,19 @@ endif
+ 
+ 
+ CFLAGS += -DRARCH_INTERNAL -DRARCH_CONSOLE
+-CFLAGS += -DHAVE_FILTERS_BUILTIN $(DEFINES)
+-CFLAGS += -DHAVE_ONLINE_UPDATER -DHAVE_UPDATE_CORES -DHAVE_UPDATE_CORE_INFO
++CFLAGS += $(DEFINES)
++ifeq ($(HAVE_FILTERS_BUILTIN), 1)
++CFLAGS += -DHAVE_FILTERS_BUILTIN
++endif
++ifeq ($(HAVE_ONLINE_UPDATER), 1)
++CFLAGS += -DHAVE_ONLINE_UPDATER
++endif
++ifeq ($(HAVE_UPDATE_CORES), 1)
++CFLAGS += -DHAVE_UPDATE_CORES
++endif
++ifeq ($(HAVE_UPDATE_CORE_INFO), 1)
++CFLAGS += -DHAVE_UPDATE_CORE_INFO
++endif
+ 
+ CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
+ CFLAGS += -Werror=implicit-function-declaration
+diff --git a/gfx/gfx_media_subtitle.h b/gfx/gfx_media_subtitle.h
+index 0c1340f..34d68b8 100644
+--- a/gfx/gfx_media_subtitle.h
++++ b/gfx/gfx_media_subtitle.h
+@@ -5,6 +5,7 @@
+ #include <stdint.h>
+ #include <boolean.h>
+ #include <retro_atomic.h>
++#include <retro_inline.h>
+ #include <formats/rsubtitle_ass.h>
+ #include <retro_common_api.h>
+ 
+@@ -36,6 +37,28 @@ typedef struct gfx_media_subtitle_mailbox
+ 
+ RETRO_BEGIN_DECLS
+ 
++#ifdef DISABLE_SUBTITLES
++static INLINE gfx_media_subtitle_t *gfx_media_subtitle_new(void) { return NULL; }
++static INLINE void gfx_media_subtitle_free(gfx_media_subtitle_t *subtitle) { (void)subtitle; }
++static INLINE bool gfx_media_subtitle_update(gfx_media_subtitle_t *subtitle,
++      const void *identity, const char *path, int64_t position_us,
++      int64_t delay_us, bool enabled)
++{
++   (void)subtitle; (void)identity; (void)path;
++   (void)position_us; (void)delay_us; (void)enabled;
++   return false;
++}
++static INLINE void gfx_media_subtitle_next(gfx_media_subtitle_t *subtitle) { (void)subtitle; }
++static INLINE void gfx_media_subtitle_suspend(gfx_media_subtitle_t *subtitle) { (void)subtitle; }
++static INLINE const gfx_media_subtitle_view_t *gfx_media_subtitle_view(
++      const gfx_media_subtitle_t *subtitle) { (void)subtitle; return NULL; }
++static INLINE void gfx_media_subtitle_publish(gfx_media_subtitle_mailbox_t *mailbox,
++      const gfx_media_subtitle_view_t *view) { (void)mailbox; (void)view; }
++static INLINE rsubtitle_srt_t *gfx_media_subtitle_acquire(gfx_media_subtitle_mailbox_t *mailbox,
++      int64_t *time_us) { (void)mailbox; (void)time_us; return NULL; }
++static INLINE bool gfx_media_subtitle_consume(gfx_media_subtitle_mailbox_t *mailbox,
++      gfx_media_subtitle_view_t *view) { (void)mailbox; (void)view; return false; }
++#else
+ /* Main-thread owner; loading and parsing run through the task queue. */
+ gfx_media_subtitle_t *gfx_media_subtitle_new(void);
+ void gfx_media_subtitle_free(gfx_media_subtitle_t *subtitle);
+@@ -56,6 +79,7 @@ rsubtitle_srt_t *gfx_media_subtitle_acquire(gfx_media_subtitle_mailbox_t *mailbo
+       int64_t *time_us);
+ bool gfx_media_subtitle_consume(gfx_media_subtitle_mailbox_t *mailbox,
+       gfx_media_subtitle_view_t *view);
++#endif
+ 
+ RETRO_END_DECLS
+ 
+diff --git a/menu/menu_media_controls.c b/menu/menu_media_controls.c
+index 16b2bf9..82acdb2 100644
+--- a/menu/menu_media_controls.c
++++ b/menu/menu_media_controls.c
+@@ -716,6 +716,11 @@ static int menu_ass_glyph(void *user, const char *text, int x, int y, int px,
+ 
+ int menu_media_ass_draw(menu_media_controls_t *media, rsubtitle_ass_target_t *target)
+ {
++#ifdef DISABLE_SUBTITLES
++   (void)media;
++   (void)target;
++   return 0;
++#else
+    int64_t time_us;
+    rsubtitle_srt_t *track = gfx_media_subtitle_acquire(&media->subtitle_mailbox, &time_us);
+    int drawn;
+@@ -723,6 +728,7 @@ int menu_media_ass_draw(menu_media_controls_t *media, rsubtitle_ass_target_t *ta
+    drawn = rsubtitle_ass_render(track, time_us, target);
+    rsubtitle_srt_free(track);
+    return drawn;
++#endif
+ }
+ 
+ static void menu_media_subtitle_draw(menu_media_controls_t *media,
+-- 
+2.56.1
+

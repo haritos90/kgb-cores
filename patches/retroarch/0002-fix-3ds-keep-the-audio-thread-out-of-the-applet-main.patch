@@ -1,0 +1,115 @@
+From efc0e9f44f2625e9441b76bab800f745d922a4c2 Mon Sep 17 00:00:00 2001
+From: KGB Project <noreply@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:04:17 +0100
+Subject: [PATCH 2/5] fix(3ds): keep the audio thread out of the applet main
+ loop
+
+With the threaded audio pipeline, ctr_dsp_audio_write() runs on the audio thread and calling aptMainLoop() there lets the HOME suspend hook call audio_thread_block() from the audio thread itself, deadlocking shutdown. Guard aptMainLoop() with !threadGetCurrent() so only the main thread polls APT, and update samples/audio/ctr_audio mocks and tests to cover both main and worker threads.
+---
+ audio/drivers/ctr_dsp_audio.c            |  7 +++++--
+ samples/audio/ctr_audio/3ds.h            |  2 ++
+ samples/audio/ctr_audio/ctr_audio_test.c | 24 ++++++++++++++++++++++++
+ samples/audio/ctr_audio/ctr_mock.c       |  7 ++++++-
+ samples/audio/ctr_audio/ctr_mock.h       |  3 +++
+ 5 files changed, 40 insertions(+), 3 deletions(-)
+
+diff --git a/audio/drivers/ctr_dsp_audio.c b/audio/drivers/ctr_dsp_audio.c
+index 154ff66..80106d5 100644
+--- a/audio/drivers/ctr_dsp_audio.c
++++ b/audio/drivers/ctr_dsp_audio.c
+@@ -306,8 +306,11 @@ static ssize_t ctr_dsp_audio_write(void *data, const void *buf, size_t len)
+                return 0;
+ 
+             /* Run aptMainLoop to update APT state if DSP state
+-             * changed, this prevents a hang on sleep. */
+-            if (!aptMainLoop())
++             * changed, this prevents a hang on sleep. Only on the main
++             * thread, which has no libctru thread handle: the audio
++             * thread would take the HOME button, whose hook stops the
++             * audio and waits for the audio thread, itself. */
++            if (!threadGetCurrent() && !aptMainLoop())
+             {
+                retroarch_main_quit();
+                return -1;
+diff --git a/samples/audio/ctr_audio/3ds.h b/samples/audio/ctr_audio/3ds.h
+index 322d95b..f72c255 100644
+--- a/samples/audio/ctr_audio/3ds.h
++++ b/samples/audio/ctr_audio/3ds.h
+@@ -109,6 +109,8 @@ void LightEvent_Signal(LightEvent *event);
+ int  LightEvent_TryWait(LightEvent *event);
+ int  LightEvent_WaitTimeout(LightEvent *event, s64 timeout_ns);
+ 
++typedef struct Thread_tag *Thread;
++Thread threadGetCurrent(void);
+ bool aptMainLoop(void);
+ 
+ /* Kernel events */
+diff --git a/samples/audio/ctr_audio/ctr_audio_test.c b/samples/audio/ctr_audio/ctr_audio_test.c
+index f20e914..977c7f8 100644
+--- a/samples/audio/ctr_audio/ctr_audio_test.c
++++ b/samples/audio/ctr_audio/ctr_audio_test.c
+@@ -170,6 +170,30 @@ static void test_dsp(void)
+    CHECK(mock_event_waits > 0, "it waits on the frame event",
+          mock_event_waits, 1);
+ 
++   /* Blocking on the main thread: aptMainLoop() runs and a false return
++    * quits cleanly. */
++   mock_current_thread      = NULL;
++   mock_apt_main_loop_calls = 0;
++   mock_apt_main_loop_ret   = false;
++   wrote = drv->write(h, big, sizeof(big));
++   CHECK(wrote == -1, "main thread stops write when aptMainLoop returns false",
++         wrote, (ssize_t)-1);
++   CHECK(mock_apt_main_loop_calls == 1, "main thread calls aptMainLoop once",
++         mock_apt_main_loop_calls, 1);
++
++   /* Blocking on the audio thread (non-NULL libctru Thread handle):
++    * aptMainLoop() must never be called or HOME suspend deadlocks. */
++   mock_current_thread      = (Thread)&h;
++   mock_apt_main_loop_calls = 0;
++   mock_apt_main_loop_ret   = false;
++   wrote = drv->write(h, big, sizeof(big));
++   CHECK(wrote == (ssize_t)HALF_RING, "audio thread finishes blocking write",
++         wrote, HALF_RING);
++   CHECK(mock_apt_main_loop_calls == 0, "audio thread never calls aptMainLoop",
++         mock_apt_main_loop_calls, 0);
++   mock_current_thread      = NULL;
++   mock_apt_main_loop_ret   = true;
++
+    /* A DSP that has stopped: the write gives up having written nothing,
+     * one bounded wait at a time */
+    mock_dsp_stopped = true;
+diff --git a/samples/audio/ctr_audio/ctr_mock.c b/samples/audio/ctr_audio/ctr_mock.c
+index fab0361..ee20c2e 100644
+--- a/samples/audio/ctr_audio/ctr_mock.c
++++ b/samples/audio/ctr_audio/ctr_mock.c
+@@ -137,7 +137,12 @@ int  LightEvent_WaitTimeout(LightEvent *event, s64 timeout_ns)
+    return LightEvent_TryWait(event);
+ }
+ 
+-bool aptMainLoop(void) { return true; }
++Thread   mock_current_thread      = NULL;
++unsigned mock_apt_main_loop_calls = 0;
++bool     mock_apt_main_loop_ret   = true;
++
++Thread threadGetCurrent(void) { return mock_current_thread; }
++bool aptMainLoop(void) { mock_apt_main_loop_calls++; return mock_apt_main_loop_ret; }
+ 
+ /* One kernel event, one-shot. A wait on it is a DSP frame: the channel
+  * plays mock_frames_per_sleep frames and NDSP calls back, unless
+diff --git a/samples/audio/ctr_audio/ctr_mock.h b/samples/audio/ctr_audio/ctr_mock.h
+index 063eaf0..2ef6241 100644
+--- a/samples/audio/ctr_audio/ctr_mock.h
++++ b/samples/audio/ctr_audio/ctr_mock.h
+@@ -21,5 +21,8 @@ extern u32 mock_frames_per_sleep;
+ extern unsigned mock_sleeps;
+ extern unsigned mock_event_waits;
+ extern bool     mock_dsp_stopped;
++extern Thread   mock_current_thread;
++extern unsigned mock_apt_main_loop_calls;
++extern bool     mock_apt_main_loop_ret;
+ 
+ #endif
+-- 
+2.56.1
+

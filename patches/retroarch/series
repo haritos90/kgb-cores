@@ -1,0 +1,5 @@
+0001-feat-3ds-launch-RomFS-path.txt-and-harden-single-tit.patch
+0002-fix-3ds-keep-the-audio-thread-out-of-the-applet-main.patch
+0003-fix-3ds-initialize-ps-service-and-check-RNG-result-f.patch
+0004-fix-config-persist-keychain-credentials-while-core-o.patch
+0005-build-3ds-gate-AC3-subtitles-RAR-filters-and-online-.patch

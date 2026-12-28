@@ -1,0 +1,420 @@
+From 36f06349cea5884d3b6fa871000560451b044e1e Mon Sep 17 00:00:00 2001
+From: KGB Project <noreply@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:03:38 +0100
+Subject: [PATCH 1/5] feat(3ds): launch RomFS path.txt and harden single-title
+ builds
+
+Read romfs:/path.txt and optional romfs:/kgb-core.txt when a 3DS CIA starts with no argument block, clamping the rewritten sdmc:/ path to 511 bytes and explicitly rejecting truncated lines. Under KGB_SINGLE_TITLE, disable core forking and exec, hide Load Core and Restart RetroArch, skip salamander config writes, and default quit_on_close_content to CLI.
+---
+ Makefile.ctr                    |   7 ++
+ config.def.h                    |   4 +
+ configuration.c                 |   8 ++
+ frontend/drivers/platform_ctr.c |  22 +++++
+ menu/menu_displaylist.c         |   3 +
+ os/ctr/ctr_kgb.h                |  19 +++++
+ os/ctr/ctr_system.c             | 137 +++++++++++++++++++++++++++++++-
+ retroarch.c                     |   4 +-
+ 8 files changed, 201 insertions(+), 3 deletions(-)
+ create mode 100644 os/ctr/ctr_kgb.h
+
+diff --git a/Makefile.ctr b/Makefile.ctr
+index 5e87d2c..397b76e 100644
+--- a/Makefile.ctr
++++ b/Makefile.ctr
+@@ -12,6 +12,7 @@ BUILD_CIA               = 1
+ LIBCTRU_NO_DEPRECATION  = 1
+ USE_CTRULIB_2 ?= $(if $(shell grep -sl gspPresentBuffer $(or $(CTRULIB),$(DEVKITPRO)/libctru)/include/3ds/services/gspgpu.h),1,0)
+ LOAD_WITHOUT_CORE_INFO ?= 0
++KGB_SINGLE_TITLE       ?= 0
+ 
+ APP_TITLE            = RetroArch 3DS
+ APP_DESCRIPTION      = RetroArch 3DS
+@@ -34,11 +35,13 @@ OBJ += os/ctr/ctr_system.o
+ OBJ += os/ctr/ctr_memory.o
+ OBJ += os/ctr/ctr_linear.o
+ OBJ += os/ctr/gpu_old.o
++ifneq ($(KGB_SINGLE_TITLE), 1)
+ OBJ += os/ctr/exec-3dsx/exec_cia.o \
+ 	os/ctr/exec-3dsx/exec_3dsx.o \
+ 	os/ctr/exec-3dsx/mini-hb-menu/launch.o \
+ 	os/ctr/exec-3dsx/mini-hb-menu/loaders/rosalina.o \
+ 	os/ctr/exec-3dsx/mini-hb-menu/loaders/hax2.o
++endif
+ 
+ ifeq ($(APP_BIG_TEXT_SECTION), 1)
+ 	APP_USE_SVCHAX = 1
+@@ -137,6 +140,10 @@ ifeq ($(LOAD_WITHOUT_CORE_INFO),1)
+ 	CFLAGS += -DLOAD_WITHOUT_CORE_INFO
+ endif
+ 
++ifeq ($(KGB_SINGLE_TITLE),1)
++	CFLAGS += -DKGB_SINGLE_TITLE
++endif
++
+ ifeq ($(strip $(DEVKITTOOLS)),)
+ 	ifeq ($(strip $(USE_CTRULIB_2)),1)
+ 		DEVKITTOOLS = $(DEVKITPRO)/tools
+diff --git a/config.def.h b/config.def.h
+index 711cc57..f15a834 100644
+--- a/config.def.h
++++ b/config.def.h
+@@ -1018,7 +1018,11 @@
+ #define DEFAULT_MENU_INSERT_DISK_RESUME true
+ #define DEFAULT_MENU_AUTO_INSERT_DISK true
+ 
++#ifdef KGB_SINGLE_TITLE
++#define DEFAULT_QUIT_ON_CLOSE_CONTENT QUIT_ON_CLOSE_CONTENT_CLI
++#else
+ #define DEFAULT_QUIT_ON_CLOSE_CONTENT QUIT_ON_CLOSE_CONTENT_DISABLED
++#endif
+ 
+ /* While the menu is active, supported drivers
+  * will display a screensaver after SCREENSAVER_TIMEOUT
+diff --git a/configuration.c b/configuration.c
+index c4c1734..599e545 100644
+--- a/configuration.c
++++ b/configuration.c
+@@ -13299,6 +13299,9 @@ void config_load_file_salamander(void)
+ 
+ void config_save_file_salamander(void)
+ {
++#ifdef KGB_SINGLE_TITLE
++   return;
++#else
+    config_file_t *conf       = NULL;
+    const char *libretro_path = path_get(RARCH_PATH_CORE);
+    char config_path[PATH_MAX_LENGTH];
+@@ -13342,12 +13345,16 @@ void config_save_file_salamander(void)
+ 
+    if (conf)
+       config_file_free(conf);
++#endif
+ }
+ 
+ /* This frontend came up: the core salamander launched is not to be
+  * passed over at the next boot. */
+ void config_clear_salamander_pending(void)
+ {
++#ifdef KGB_SINGLE_TITLE
++   return;
++#else
+    config_file_t *conf = NULL;
+    char config_path[PATH_MAX_LENGTH];
+    char pending[PATH_MAX_LENGTH];
+@@ -13367,6 +13374,7 @@ void config_clear_salamander_pending(void)
+    }
+ 
+    config_file_free(conf);
++#endif
+ }
+ #endif
+ 
+diff --git a/frontend/drivers/platform_ctr.c b/frontend/drivers/platform_ctr.c
+index 2dbdfb9..ce48e1f 100644
+--- a/frontend/drivers/platform_ctr.c
++++ b/frontend/drivers/platform_ctr.c
+@@ -48,8 +48,11 @@
+ #include "../../verbosity.h"
+ 
+ #include "os/ctr/ctr_debug.h"
++#include "os/ctr/ctr_kgb.h"
++#ifndef KGB_SINGLE_TITLE
+ #include "os/ctr/exec-3dsx/exec_3dsx.h"
+ #include "os/ctr/exec-3dsx/exec_cia.h"
++#endif
+ 
+ #ifndef IS_SALAMANDER
+ #ifdef HAVE_MENU
+@@ -65,7 +68,9 @@
+ #include "../../menu/menu_entries.h"
+ #include <compat/strl.h>
+ 
++#ifndef KGB_SINGLE_TITLE
+ static enum frontend_fork ctr_fork_mode = FRONTEND_FORK_NONE;
++#endif
+ static const char* elf_path_cst         = "sdmc:/retroarch/retroarch.3dsx";
+ 
+ #ifdef IS_SALAMANDER
+@@ -197,6 +202,7 @@ static void frontend_ctr_deinit(void* data)
+ #endif
+ }
+ 
++#ifndef KGB_SINGLE_TITLE
+ static void frontend_ctr_exec(const char *path, bool should_load_game)
+ {
+    DEBUG_VAR(path);
+@@ -307,6 +313,7 @@ static void frontend_ctr_exitspawn(char* s, size_t len, char *args)
+ #endif
+    frontend_ctr_exec(s, should_load_game);
+ }
++#endif
+ 
+ static void frontend_ctr_shutdown(bool unused)
+ {
+@@ -479,6 +486,14 @@ static void frontend_ctr_init(void* data)
+    cfguInit();
+    ptmuInit();
+    mcuHwcInit();
++#ifdef KGB_SINGLE_TITLE
++   {
++      const ctr_kgb_core_meta_t *meta = ctr_kgb_core_meta();
++      if (meta && meta->present)
++         RARCH_LOG("[CTR] KGB core=%s ver=%u mode=%s ra=%s core_rev=%s\n",
++               meta->core, meta->core_ver, meta->mode, meta->ra, meta->core_rev);
++   }
++#endif
+ #endif
+ }
+ 
+@@ -595,6 +610,12 @@ frontend_ctx_driver_t frontend_ctx_ctr =
+    frontend_ctr_get_env,         /* get_env                        */
+    frontend_ctr_init,            /* init                           */
+    frontend_ctr_deinit,          /* deinit                         */
++#ifdef KGB_SINGLE_TITLE
++   NULL,                         /* exitspawn                      */
++   NULL,                         /* process_args                   */
++   NULL,                         /* exec                           */
++   NULL,                         /* set_fork                       */
++#else
+    frontend_ctr_exitspawn,       /* exitspawn                      */
+    NULL,                         /* process_args                   */
+    frontend_ctr_exec,            /* exec                           */
+@@ -602,6 +623,7 @@ frontend_ctx_driver_t frontend_ctx_ctr =
+    NULL,                         /* set_fork                       */
+ #else
+    frontend_ctr_set_fork,        /* set_fork                       */
++#endif
+ #endif
+    frontend_ctr_shutdown,        /* shutdown                       */
+    frontend_ctr_get_name,        /* get_name                       */
+diff --git a/menu/menu_displaylist.c b/menu/menu_displaylist.c
+index 493430e..0d754a4 100644
+--- a/menu/menu_displaylist.c
++++ b/menu/menu_displaylist.c
+@@ -20896,6 +20896,9 @@ static bool menu_displaylist_ctl_internal(
+ #endif
+ 
+ #if !TARGET_OS_IPHONE
++#ifndef HAVE_DYNAMIC
++               if (frontend_driver_has_fork())
++#endif
+                if (settings->bools.menu_show_restart_retroarch)
+                   if (MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(
+                         info->list,
+diff --git a/os/ctr/ctr_kgb.h b/os/ctr/ctr_kgb.h
+new file mode 100644
+index 0000000..80b04ef
+--- /dev/null
++++ b/os/ctr/ctr_kgb.h
+@@ -0,0 +1,19 @@
++#ifndef CTR_KGB_H
++#define CTR_KGB_H
++
++#include <stdbool.h>
++
++typedef struct ctr_kgb_core_meta
++{
++   bool     present;
++   unsigned schema;
++   unsigned core_ver;
++   char     core[32];
++   char     ra[16];
++   char     core_rev[16];
++   char     mode[16];
++} ctr_kgb_core_meta_t;
++
++const ctr_kgb_core_meta_t *ctr_kgb_core_meta(void);
++
++#endif
+diff --git a/os/ctr/ctr_system.c b/os/ctr/ctr_system.c
+index 73056cc..11ea97a 100644
+--- a/os/ctr/ctr_system.c
++++ b/os/ctr/ctr_system.c
+@@ -5,7 +5,9 @@
+ #include <unistd.h>
+ #include <string.h>
+ #include <stdlib.h>
++#include <sys/stat.h>
+ #include "ctr_debug.h"
++#include "ctr_kgb.h"
+ 
+ #define CTR_APPMEMALLOC_PTR ((u32*)0x1FF80040)
+ 
+@@ -198,6 +200,135 @@ Result APT_ReceiveDeliverArg_(void* param, size_t param_size,
+ 	return cmdbuf[1];
+ }
+ 
++#define CTR_ROMFS_PATH_MAX 512
++
++static ctr_kgb_core_meta_t ctr_kgb_meta;
++
++const ctr_kgb_core_meta_t *ctr_kgb_core_meta(void)
++{
++   return &ctr_kgb_meta;
++}
++
++static void ctr_copy_field(char *dst, size_t dst_size, const char *src)
++{
++   size_t len;
++   if (!dst_size)
++      return;
++   len = strlen(src);
++   if (len >= dst_size)
++      len = dst_size - 1;
++   memcpy(dst, src, len);
++   dst[len] = '\0';
++}
++
++static bool ctr_parse_uint(const char *s, unsigned *out)
++{
++   char *end = NULL;
++   unsigned long val;
++   if (!s || *s < '0' || *s > '9')
++      return false;
++   val = strtoul(s, &end, 10);
++   if (!end || *end != '\0')
++      return false;
++   *out = (unsigned)val;
++   return true;
++}
++
++/* Parse optional romfs:/kgb-core.txt metadata while RomFS is mounted. */
++static void ctr_romfs_read_kgb_core(void)
++{
++   char line[128];
++   FILE *file;
++
++   memset(&ctr_kgb_meta, 0, sizeof(ctr_kgb_meta));
++
++   file = fopen("romfs:/kgb-core.txt", "rb");
++   if (!file)
++      return;
++
++   while (fgets(line, sizeof(line), file))
++   {
++      char *eq;
++      size_t len = strlen(line);
++      if (len > 0 && line[len - 1] != '\n' && line[len - 1] != '\r')
++      {
++         int ch;
++         while ((ch = fgetc(file)) != EOF && ch != '\n')
++            ;
++      }
++      line[strcspn(line, "\r\n")] = '\0';
++      eq = strchr(line, '=');
++      if (!eq || eq == line)
++         continue;
++      *eq++ = '\0';
++
++      if (!strcmp(line, "schema"))
++         ctr_parse_uint(eq, &ctr_kgb_meta.schema);
++      else if (!strcmp(line, "core_ver"))
++         ctr_parse_uint(eq, &ctr_kgb_meta.core_ver);
++      else if (!strcmp(line, "core"))
++         ctr_copy_field(ctr_kgb_meta.core, sizeof(ctr_kgb_meta.core), eq);
++      else if (!strcmp(line, "ra"))
++         ctr_copy_field(ctr_kgb_meta.ra, sizeof(ctr_kgb_meta.ra), eq);
++      else if (!strcmp(line, "core_rev"))
++         ctr_copy_field(ctr_kgb_meta.core_rev, sizeof(ctr_kgb_meta.core_rev), eq);
++      else if (!strcmp(line, "mode"))
++         ctr_copy_field(ctr_kgb_meta.mode, sizeof(ctr_kgb_meta.mode), eq);
++   }
++
++   fclose(file);
++   ctr_kgb_meta.present = (ctr_kgb_meta.schema == 1 && ctr_kgb_meta.core[0] != '\0');
++}
++
++/* The content this title's own RomFS names: the first line of path.txt,
++ * a card path such as "sd:/roms/gb/Game.gb". NULL when there is no such
++ * line, the rewritten path exceeds 511 bytes, or the target is not a file. */
++static char *ctr_romfs_content_path(void)
++{
++   static char path[CTR_ROMFS_PATH_MAX];
++   struct stat sbuff;
++   FILE *file;
++   bool found = false;
++
++   /* A .3dsx has no title, and libctru looks for its RomFS through the
++    * arguments, which are not set up yet. */
++   if (__service_ptr || R_FAILED(romfsInit()))
++      return NULL;
++
++   ctr_romfs_read_kgb_core();
++
++   if ((file = fopen("romfs:/path.txt", "rb")))
++   {
++      /* Two characters in, so that "sd:/" can become "sdmc:/" in place.
++       * Buffer holds at most 511 bytes + NUL after rewrite. */
++      if (fgets(path + 2, sizeof(path) - 2, file)
++            && !strncmp(path + 2, "sd:/", 4))
++      {
++         if (strpbrk(path + 2, "\r\n") != NULL)
++            found = true;
++         else
++         {
++            int next = fgetc(file);
++            if (next == EOF || next == '\n' || next == '\r')
++               found = true;
++         }
++      }
++      fclose(file);
++   }
++   romfsExit();
++
++   if (!found)
++      return NULL;
++
++   memcpy(path, "sdmc", 4);
++   path[strcspn(path, "\r\n")] = '\0';
++
++   if (stat(path, &sbuff) != 0 || !S_ISREG(sbuff.st_mode))
++      return NULL;
++
++   return path;
++}
++
+ void __system_initArgv(void)
+ {
+    int i;
+@@ -235,9 +366,11 @@ void __system_initArgv(void)
+    }
+    else
+    {
+-      __system_argc    = 1;
+-      __system_argv    = (char**) malloc(sizeof(char**) * 2);
++      char *content    = ctr_romfs_content_path();
++      __system_argc    = content ? 2 : 1;
++      __system_argv    = (char**) malloc(sizeof(char**) * 3);
+       __system_argv[0] = "sdmc:/retroarch/retroarch";
++      __system_argv[1] = content;
+    }
+    __system_argv[__system_argc] = NULL;
+ }
+diff --git a/retroarch.c b/retroarch.c
+index 444bccf..3838b9f 100644
+--- a/retroarch.c
++++ b/retroarch.c
+@@ -5892,7 +5892,7 @@ bool command_event(enum event_command cmd, void *data)
+       case CMD_EVENT_MENU_SAVE_CURRENT_CONFIG:
+          /* Same as at quit: the companion's live layout first. */
+          ui_companion_event_command(CMD_EVENT_MENU_SAVE_CURRENT_CONFIG);
+-#if !defined(HAVE_DYNAMIC)
++#if !defined(HAVE_DYNAMIC) && !defined(KGB_SINGLE_TITLE)
+          config_save_file_salamander();
+ #endif
+ #ifdef HAVE_CONFIGFILE
+@@ -11547,9 +11547,11 @@ static bool retroarch_main_quit_begin(void)
+ 
+ #if !defined(HAVE_DYNAMIC)
+    {
++#ifndef KGB_SINGLE_TITLE
+       /* Salamander sets RUNLOOP_FLAG_SHUTDOWN_INITIATED prior, so we need to handle it separately */
+       /* config_save_file_salamander() must be called independent of config_save_on_exit */
+       config_save_file_salamander();
++#endif
+       if (config_save_on_exit)
+          command_event(CMD_EVENT_MENU_SAVE_CURRENT_CONFIG, NULL);
+    }
+-- 
+2.56.1
+

@@ -1,0 +1,93 @@
+From 0b9940835b18f34ffa937e6b8e2028115241baf0 Mon Sep 17 00:00:00 2001
+From: KGB Project <noreply@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:05:09 +0100
+Subject: [PATCH 3/5] fix(3ds): initialize ps service and check RNG result for
+ TLS
+
+RetroSSL and keychain crypto call crypto_random_bytes() -> PS_GenerateRandomBytes(), which silently failed on 3DS because psInit() was never called, template.rsf omitted ps:ps from ServiceAccessControl, and kdf.c discarded the Result code, leaving all-zero ECDHE keys that broke every HTTPS/RetroAchievements handshake. Initialize and tear down ps:ps in frontend_ctr_init/deinit, add ps:ps to template.rsf, and return -1 in kdf.c when PS_GenerateRandomBytes fails.
+---
+ frontend/drivers/platform_ctr.c | 11 +++++++++++
+ libretro-common/crypto/kdf.c    |  4 ++--
+ pkg/ctr/tools/template.rsf      |  1 +
+ 3 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/frontend/drivers/platform_ctr.c b/frontend/drivers/platform_ctr.c
+index ce48e1f..70d339d 100644
+--- a/frontend/drivers/platform_ctr.c
++++ b/frontend/drivers/platform_ctr.c
+@@ -26,6 +26,7 @@
+ #include <3ds/svc.h>
+ #include <3ds/os.h>
+ #include <3ds/services/cfgu.h>
++#include <3ds/services/ps.h>
+ #include <3ds/services/ptmu.h>
+ #include <3ds/services/mcuhwc.h>
+ 
+@@ -72,6 +73,9 @@
+ static enum frontend_fork ctr_fork_mode = FRONTEND_FORK_NONE;
+ #endif
+ static const char* elf_path_cst         = "sdmc:/retroarch/retroarch.3dsx";
++#ifndef IS_SALAMANDER
++static bool ctr_ps_inited               = false;
++#endif
+ 
+ #ifdef IS_SALAMANDER
+ static void get_first_valid_core(char* path_return, size_t len)
+@@ -193,6 +197,11 @@ static void frontend_ctr_deinit(void* data)
+ 
+    mcuHwcExit();
+    ptmuExit();
++   if (ctr_ps_inited)
++   {
++      psExit();
++      ctr_ps_inited = false;
++   }
+    cfguExit();
+    ndspExit();
+    csndExit();
+@@ -484,6 +493,8 @@ static void frontend_ctr_init(void* data)
+       audio_ctr_dsp = audio_null;
+    }
+    cfguInit();
++   if (R_SUCCEEDED(psInit()))
++      ctr_ps_inited = true;
+    ptmuInit();
+    mcuHwcInit();
+ #ifdef KGB_SINGLE_TITLE
+diff --git a/libretro-common/crypto/kdf.c b/libretro-common/crypto/kdf.c
+index 49f4f8c..878ef66 100644
+--- a/libretro-common/crypto/kdf.c
++++ b/libretro-common/crypto/kdf.c
+@@ -435,6 +435,7 @@ int pbkdf2_hmac_sha256(const uint8_t *password, size_t password_len,
+ #include <bcrypt.h>
+ #elif defined(_3DS)
+ #include <3ds/types.h>
++#include <3ds/result.h>
+ #include <3ds/services/ps.h>
+ #elif defined(VITA)
+ #include <psp2/kernel/rng.h>
+@@ -526,8 +527,7 @@ int crypto_random_bytes(uint8_t *buf, size_t len)
+    return (BCryptGenRandom(NULL, buf, (ULONG)len,
+             BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) ? 0 : -1;
+ #elif defined(_3DS)
+-   PS_GenerateRandomBytes(buf, len);
+-   return 0;
++   return R_SUCCEEDED(PS_GenerateRandomBytes(buf, len)) ? 0 : -1;
+ #elif defined(VITA)
+    while (len)
+    {
+diff --git a/pkg/ctr/tools/template.rsf b/pkg/ctr/tools/template.rsf
+index e3e9e77..ac689f3 100644
+--- a/pkg/ctr/tools/template.rsf
++++ b/pkg/ctr/tools/template.rsf
+@@ -164,6 +164,7 @@ AccessControlInfo:
+    - nfc:u
+    - nim:aoc
+    - nwm::UDS
++   - ps:ps
+    - ptm:u
+    - ptm:sysm
+    - qtm:u
+-- 
+2.56.1
+
