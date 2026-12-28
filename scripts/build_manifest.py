@@ -10,6 +10,7 @@ keys or the network.
 import argparse
 import importlib.util
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -34,6 +35,43 @@ common = _load_sibling("common")
 pack_kct = _load_sibling("pack_kct")
 
 INDEX_HEADER = "kind\tkey\tsha256\traw_bytes\tpacked_bytes\tcore_ver\tflags\textra"
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+CANONICAL_UINT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+CANONICAL_POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
+CANONICAL_FLAGS_RE = re.compile(r"^0x[0-9a-f]{4}$")
+MIN_PACKED_OVERHEAD = pack_kct.KCT_HEADER_SIZE + 1 + pack_kct.EXHDR_FULL_SIZE
+MAX_PACKED_OVERHEAD = pack_kct.KCT_HEADER_SIZE + pack_kct.MAX_META_LEN + pack_kct.EXHDR_FULL_SIZE
+REQUIRED_META_KEYS = ("schema_version", "signed_at", "ra_rev")
+REQUIRED_EXTRA_KEYS = (
+    "path",
+    "code_blz_bytes",
+    "code_sha256",
+    "exheader_sha256",
+    "ra_rev",
+    "core_rev",
+    "license",
+    "o3ds_ok",
+    "systems",
+)
+
+
+def is_safe_kct_name(name: str) -> bool:
+    """Return True iff name is a safe canonical `<core>.kct` filename (no '..', no leading '.')."""
+    if not name or "/" in name or "\\" in name or ".." in name:
+        return False
+    if name.startswith(".") or not name.endswith(".kct"):
+        return False
+    stem = name[:-4]
+    if not stem or stem.startswith("."):
+        return False
+    return bool(common.CORE_KEY_RE.match(stem))
+
+
+def validate_safe_kct_name(name: str) -> str:
+    """Validate `<core>.kct` filename safety and return its canonical core stem."""
+    if not is_safe_kct_name(name):
+        raise ValueError(f"unsafe .kct filename: {name!r}")
+    return name[:-4]
 
 
 def verify_and_format_kct_row(
@@ -43,14 +81,22 @@ def verify_and_format_kct_row(
     expected_ra_rev: str,
 ) -> str:
     """Verify one `.kct` against KCT1 rules and cores.tsv, returning its manifest row."""
+    stem = validate_safe_kct_name(kct_path.name)
     blob = kct_path.read_bytes()
     info = pack_kct.verify_kct_bytes(blob, check_blz=True)
 
-    stem = kct_path.stem
     if stem != info.core:
         raise ValueError(f"{kct_path}: filename stem {stem!r} != metadata core {info.core!r}")
     if info.core not in cores_map:
         raise ValueError(f"{kct_path}: core {info.core!r} not listed in cores.tsv")
+    if info.total_size < MIN_PACKED_OVERHEAD + info.code_blz_size:
+        raise ValueError(
+            f"{kct_path}: packed_bytes {info.total_size} < minimum {MIN_PACKED_OVERHEAD + info.code_blz_size}"
+        )
+    if info.total_size > MAX_PACKED_OVERHEAD + info.code_blz_size:
+        raise ValueError(
+            f"{kct_path}: packed_bytes {info.total_size} > maximum {MAX_PACKED_OVERHEAD + info.code_blz_size}"
+        )
 
     row = cores_map[info.core]
     if row["n3ds_ok"] != "1":
@@ -59,6 +105,8 @@ def verify_and_format_kct_row(
         raise ValueError(
             f"{kct_path}: ra_rev {info.meta['ra_rev']!r} != expected {expected_ra_rev!r}"
         )
+    if not CANONICAL_POS_INT_RE.match(row["core_ver"]):
+        raise ValueError(f"{kct_path}: non-canonical cores.tsv core_ver {row['core_ver']!r}")
     expected_ver = int(row["core_ver"])
     if info.core_ver != expected_ver:
         raise ValueError(f"{kct_path}: core_ver {info.core_ver} != cores.tsv {expected_ver}")
@@ -81,6 +129,13 @@ def verify_and_format_kct_row(
             f"{kct_path}: USES_SVCHAX flag ({has_svchax}) disagrees with ctr_flags={row['ctr_flags']!r}"
         )
 
+    want_ext80 = row["system_mode"] == "80MB"
+    has_ext80 = bool(info.flags & pack_kct.FLAG_EXTENDED_MEM_80MB)
+    if has_ext80 != want_ext80:
+        raise ValueError(
+            f"{kct_path}: EXTENDED_MEM_80MB flag ({has_ext80}) disagrees with system_mode={row['system_mode']!r}"
+        )
+
     kct_sha = common.sha256_bytes(blob)
     extra = (
         f"path={kct_path.name};"
@@ -97,6 +152,171 @@ def verify_and_format_kct_row(
         f"core\t{info.core}\t{kct_sha}\t{info.code_raw_size}\t{info.total_size}\t"
         f"{info.core_ver}\t0x{info.flags:04x}\t{extra}"
     )
+
+
+def _parse_extra_fields(extra: str, lineno: int) -> dict[str, str]:
+    if not extra:
+        raise ValueError(f"manifest:{lineno}: empty core extra column")
+    parsed: dict[str, str] = {}
+    for item in extra.split(";"):
+        if "=" not in item:
+            raise ValueError(f"manifest:{lineno}: malformed extra item {item!r}")
+        ek, ev = item.split("=", 1)
+        if not ek or not ev:
+            raise ValueError(f"manifest:{lineno}: empty extra key or value {item!r}")
+        if ek in parsed:
+            raise ValueError(f"manifest:{lineno}: duplicate extra key {ek!r}")
+        parsed[ek] = ev
+    if tuple(parsed.keys()) != REQUIRED_EXTRA_KEYS:
+        raise ValueError(
+            f"manifest:{lineno}: extra keys {tuple(parsed.keys())} != canonical {REQUIRED_EXTRA_KEYS}"
+        )
+    return parsed
+
+
+def verify_manifest_text(text: str) -> dict[str, object]:
+    """Strictly parse and verify canonical `cores.index.tsv` manifest text."""
+    if not text:
+        raise ValueError("manifest is empty")
+    if "\r" in text or "\x00" in text:
+        raise ValueError("manifest contains forbidden CR or NUL byte")
+    if not text.endswith("\n"):
+        raise ValueError("manifest must end with LF")
+
+    lines = text.split("\n")[:-1]
+    if not lines or lines[0] != INDEX_HEADER:
+        raise ValueError("manifest header mismatch")
+
+    meta: dict[str, str] = {}
+    cores: list[dict[str, object]] = []
+    seen_core = False
+    prev_core_key = ""
+
+    for lineno, line in enumerate(lines[1:], start=2):
+        cols = line.split("\t")
+        if len(cols) != 8:
+            raise ValueError(f"manifest:{lineno}: expected 8 columns, got {len(cols)}")
+        kind, key, sha256_s, raw_s, packed_s, ver_s, flags_s, extra = cols
+
+        if kind == "meta":
+            if seen_core:
+                raise ValueError(f"manifest:{lineno}: meta row after core row")
+            if key in meta:
+                raise ValueError(f"manifest:{lineno}: duplicate meta key {key!r}")
+            if (raw_s, packed_s, ver_s, flags_s) != ("0", "0", "0", "0"):
+                raise ValueError(f"manifest:{lineno}: meta row numeric columns must be '0'")
+            if key == "schema_version":
+                if sha256_s != str(common.SCHEMA_VERSION) or extra != "":
+                    raise ValueError(f"manifest:{lineno}: invalid schema_version meta row")
+            elif key == "signed_at":
+                if not CANONICAL_UINT_RE.match(sha256_s) or extra != "":
+                    raise ValueError(f"manifest:{lineno}: invalid signed_at meta row {sha256_s!r}")
+            elif key == "ra_rev":
+                if not common.COMMIT40_RE.match(sha256_s):
+                    raise ValueError(f"manifest:{lineno}: invalid ra_rev meta value {sha256_s!r}")
+                if extra and (not extra.startswith("patches=") or not HEX64_RE.match(extra[8:])):
+                    raise ValueError(f"manifest:{lineno}: invalid ra_rev patches extra {extra!r}")
+            else:
+                raise ValueError(f"manifest:{lineno}: unknown meta key {key!r}")
+            meta[key] = sha256_s
+            continue
+
+        if kind != "core":
+            raise ValueError(f"manifest:{lineno}: unknown row kind {kind!r}")
+
+        seen_core = True
+        if not common.CORE_KEY_RE.match(key):
+            raise ValueError(f"manifest:{lineno}: invalid core key {key!r}")
+        if prev_core_key and key <= prev_core_key:
+            raise ValueError(f"manifest:{lineno}: core keys not strictly sorted at {key!r}")
+        prev_core_key = key
+
+        if not HEX64_RE.match(sha256_s):
+            raise ValueError(f"manifest:{lineno}: invalid sha256 {sha256_s!r}")
+        if not CANONICAL_POS_INT_RE.match(raw_s):
+            raise ValueError(f"manifest:{lineno}: non-canonical raw_bytes {raw_s!r}")
+        raw_bytes = int(raw_s)
+        if raw_bytes > pack_kct.MAX_CODE_RAW_SIZE:
+            raise ValueError(f"manifest:{lineno}: raw_bytes {raw_bytes} exceeds limit")
+
+        if not CANONICAL_POS_INT_RE.match(packed_s):
+            raise ValueError(f"manifest:{lineno}: non-canonical packed_bytes {packed_s!r}")
+        packed_bytes = int(packed_s)
+
+        if not CANONICAL_POS_INT_RE.match(ver_s):
+            raise ValueError(f"manifest:{lineno}: non-canonical core_ver {ver_s!r}")
+        core_ver = int(ver_s)
+        if not (1 <= core_ver <= 65535):
+            raise ValueError(f"manifest:{lineno}: core_ver {core_ver} out of range 1..=65535")
+
+        if not CANONICAL_FLAGS_RE.match(flags_s):
+            raise ValueError(f"manifest:{lineno}: non-canonical flags {flags_s!r}")
+        flags = int(flags_s, 16)
+        if flags & ~pack_kct.VALID_FLAGS_MASK:
+            raise ValueError(f"manifest:{lineno}: unknown flag bits 0x{flags:04x}")
+        if not (flags & pack_kct.FLAG_BLZ_COMPRESSED):
+            raise ValueError(f"manifest:{lineno}: missing BLZ_COMPRESSED flag")
+        if not (flags & pack_kct.FLAG_HAS_EXHEADER_ACDESC):
+            raise ValueError(f"manifest:{lineno}: missing HAS_EXHEADER_ACDESC flag")
+
+        extra_map = _parse_extra_fields(extra, lineno)
+        path_stem = validate_safe_kct_name(extra_map["path"])
+        if path_stem != key:
+            raise ValueError(
+                f"manifest:{lineno}: extra path {extra_map['path']!r} disagrees with core {key!r}"
+            )
+        if not CANONICAL_POS_INT_RE.match(extra_map["code_blz_bytes"]):
+            raise ValueError(
+                f"manifest:{lineno}: non-canonical code_blz_bytes {extra_map['code_blz_bytes']!r}"
+            )
+        code_blz_bytes = int(extra_map["code_blz_bytes"])
+        if code_blz_bytes > pack_kct.MAX_CODE_BLZ_SIZE:
+            raise ValueError(
+                f"manifest:{lineno}: code_blz_bytes {code_blz_bytes} exceeds limit"
+            )
+        min_packed = MIN_PACKED_OVERHEAD + code_blz_bytes
+        max_packed = MAX_PACKED_OVERHEAD + code_blz_bytes
+        if not (min_packed <= packed_bytes <= max_packed):
+            raise ValueError(
+                f"manifest:{lineno}: packed_bytes {packed_bytes} out of range {min_packed}..={max_packed}"
+            )
+        if not HEX64_RE.match(extra_map["code_sha256"]):
+            raise ValueError(f"manifest:{lineno}: invalid code_sha256")
+        if not HEX64_RE.match(extra_map["exheader_sha256"]):
+            raise ValueError(f"manifest:{lineno}: invalid exheader_sha256")
+        if not common.COMMIT40_RE.match(extra_map["ra_rev"]):
+            raise ValueError(f"manifest:{lineno}: invalid extra ra_rev")
+        if "ra_rev" in meta and extra_map["ra_rev"] != meta["ra_rev"]:
+            raise ValueError(f"manifest:{lineno}: extra ra_rev disagrees with meta ra_rev")
+        if not common.COMMIT_SHORT_OR_FULL_RE.match(extra_map["core_rev"]):
+            raise ValueError(f"manifest:{lineno}: invalid extra core_rev")
+        if extra_map["license"] not in common.ALLOWED_LICENSES:
+            raise ValueError(f"manifest:{lineno}: invalid extra license {extra_map['license']!r}")
+        if extra_map["o3ds_ok"] not in ("0", "1"):
+            raise ValueError(f"manifest:{lineno}: invalid extra o3ds_ok {extra_map['o3ds_ok']!r}")
+        if bool(flags & pack_kct.FLAG_NEW_3DS_ONLY) != (extra_map["o3ds_ok"] == "0"):
+            raise ValueError(f"manifest:{lineno}: NEW_3DS_ONLY disagrees with o3ds_ok")
+        if not common.SYSTEMS_RE.match(extra_map["systems"]):
+            raise ValueError(f"manifest:{lineno}: invalid extra systems {extra_map['systems']!r}")
+
+        cores.append(
+            {
+                "key": key,
+                "sha256": sha256_s,
+                "raw_bytes": raw_bytes,
+                "packed_bytes": packed_bytes,
+                "core_ver": core_ver,
+                "flags": flags,
+                "extra": extra_map,
+            }
+        )
+
+    for req in REQUIRED_META_KEYS:
+        if req not in meta:
+            raise ValueError(f"manifest missing required meta row: {req}")
+    if not cores:
+        raise ValueError("manifest contains no core rows")
+    return {"meta": meta, "cores": cores}
 
 
 def build_manifest_text(
@@ -123,7 +343,10 @@ def build_manifest_text(
             raise ValueError(f"{patches_dir}/BASE_COMMIT ({base}) != --ra-rev ({ra_rev})")
         ra_extra = f"patches={common.hash_patch_series(patches_dir)}"
 
-    kct_files = sorted(p for p in kct_dir.glob("*.kct") if p.is_file())
+    kct_files = sorted(
+        (p for p in kct_dir.iterdir() if p.name.endswith(".kct") and p.is_file()),
+        key=lambda p: p.name,
+    )
     if not kct_files:
         raise ValueError(f"no .kct files found under {kct_dir}")
 
@@ -143,7 +366,9 @@ def build_manifest_text(
             )
         )
 
-    return "\n".join(rows) + "\n"
+    manifest_text = "\n".join(rows) + "\n"
+    verify_manifest_text(manifest_text)
+    return manifest_text
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

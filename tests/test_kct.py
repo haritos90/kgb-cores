@@ -412,6 +412,313 @@ class TestKctContainerAndPacker(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "am:net"):
             mod.verify_kct_bytes(bytes(forged))
 
+    def _forge_kct(
+        self,
+        valid: bytes,
+        *,
+        exheader_mutator=None,
+        meta_bytes_override: bytes | None = None,
+        header_mutator=None,
+    ) -> bytes:
+        meta_len = struct.unpack_from("<I", valid, 0x18)[0]
+        exhdr_sz = struct.unpack_from("<I", valid, 0x14)[0]
+        meta_bytes = valid[0x60 : 0x60 + meta_len]
+        exhdr = bytearray(valid[0x60 + meta_len : 0x60 + meta_len + exhdr_sz])
+        code_blz = valid[0x60 + meta_len + exhdr_sz :]
+        if exheader_mutator is not None:
+            exheader_mutator(exhdr)
+        if meta_bytes_override is not None:
+            meta_bytes = meta_bytes_override
+        hdr = bytearray(valid[:0x60])
+        struct.pack_into("<I", hdr, 0x14, len(exhdr))
+        struct.pack_into("<I", hdr, 0x18, len(meta_bytes))
+        hdr[0x20:0x40] = hashlib.sha256(code_blz).digest()
+        hdr[0x40:0x60] = hashlib.sha256(exhdr).digest()
+        if header_mutator is not None:
+            header_mutator(hdr)
+        return bytes(hdr) + meta_bytes + bytes(exhdr) + code_blz
+
+    def _make_valid_kct(self, mod) -> tuple[bytes, bytes]:
+        raw_code = b"\x00\x00\xa0\xe1" * 1024
+        blz_code = encode_blz_simple(raw_code)
+        cxi = build_synthetic_cxi(build_synthetic_exheader(), blz_code)
+        valid = mod.pack_kct_bytes_from_image(
+            cxi,
+            core="gambatte",
+            core_ver=2,
+            ra_rev=SAMPLE_RA_REV,
+            core_rev=SAMPLE_CORE_REV,
+            license_tag="GPL-2.0",
+            systems="gb,gbc",
+            flags_extra=0,
+        )
+        return valid, blz_code
+
+    def test_sac_wildcards_gaps_duplicates_and_slot_format_rejected(self):
+        mod = load_pack_module()
+        valid, blz_code = self._make_valid_kct(mod)
+
+        # 1. Wildcard entries (am:*, am:n*, a*, *, ps:*) rejected at pack and verify time.
+        for wildcard in ("am:*", "am:n*", "a*", "*", "ps:*"):
+            cxi = build_synthetic_cxi(
+                build_synthetic_exheader(services=["APT:U", "fs:USER", "ps:ps", wildcard]),
+                blz_code,
+            )
+            with self.assertRaisesRegex(ValueError, "wildcard"):
+                mod.pack_kct_bytes_from_image(
+                    cxi,
+                    core="gambatte",
+                    core_ver=2,
+                    ra_rev=SAMPLE_RA_REV,
+                    core_rev=SAMPLE_CORE_REV,
+                    license_tag="GPL-2.0",
+                    systems="gb,gbc",
+                )
+
+            raw_w = wildcard.encode("ascii").ljust(8, b"\x00")
+            forged = self._forge_kct(
+                valid,
+                exheader_mutator=lambda e, w=raw_w: (
+                    e.__setitem__(slice(0x250 + 8 * 8, 0x250 + 9 * 8), w),
+                    e.__setitem__(slice(0x650 + 8 * 8, 0x650 + 9 * 8), w),
+                ),
+            )
+            with self.assertRaisesRegex(ValueError, "wildcard"):
+                mod.verify_kct_bytes(forged)
+
+        # 2. Empty-slot gap in SAC (slot 0 empty, slot 1 ps:ps; or gap between entries).
+        def put_gap_aci(e: bytearray) -> None:
+            e[0x250 : 0x250 + 34 * 8] = bytes(34 * 8)
+            e[0x250 + 8 : 0x250 + 13] = b"ps:ps"
+
+        def put_gap_both(e: bytearray) -> None:
+            for base in (0x250, 0x650):
+                e[base : base + 34 * 8] = bytes(34 * 8)
+                e[base : base + 5] = b"APT:U"
+                e[base + 16 : base + 21] = b"ps:ps"
+
+        for mut in (put_gap_aci, put_gap_both):
+            raw_ex = bytearray(build_synthetic_exheader())
+            mut(raw_ex)
+            cxi = build_synthetic_cxi(bytes(raw_ex), blz_code)
+            with self.assertRaisesRegex(ValueError, "empty slot"):
+                mod.pack_kct_bytes_from_image(
+                    cxi,
+                    core="gambatte",
+                    core_ver=2,
+                    ra_rev=SAMPLE_RA_REV,
+                    core_rev=SAMPLE_CORE_REV,
+                    license_tag="GPL-2.0",
+                    systems="gb,gbc",
+                )
+            forged = self._forge_kct(valid, exheader_mutator=mut)
+            with self.assertRaisesRegex(ValueError, "empty slot"):
+                mod.verify_kct_bytes(forged)
+
+        # 3. Duplicate SAC entries (in ACI only, AccessDesc only, or both) must be rejected.
+        def put_dup_aci_only(e: bytearray) -> None:
+            e[0x250 + 8 * 8 : 0x250 + 8 * 8 + 5] = b"ps:ps"
+
+        def put_dup_acdesc_only(e: bytearray) -> None:
+            e[0x650 + 8 * 8 : 0x650 + 8 * 8 + 5] = b"ps:ps"
+
+        def put_dup_both(e: bytearray) -> None:
+            e[0x250 + 8 * 8 : 0x250 + 8 * 8 + 5] = b"ps:ps"
+            e[0x650 + 8 * 8 : 0x650 + 8 * 8 + 5] = b"ps:ps"
+
+        for mut in (put_dup_aci_only, put_dup_acdesc_only, put_dup_both):
+            raw_ex = bytearray(build_synthetic_exheader())
+            mut(raw_ex)
+            cxi = build_synthetic_cxi(bytes(raw_ex), blz_code)
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                mod.pack_kct_bytes_from_image(
+                    cxi,
+                    core="gambatte",
+                    core_ver=2,
+                    ra_rev=SAMPLE_RA_REV,
+                    core_rev=SAMPLE_CORE_REV,
+                    license_tag="GPL-2.0",
+                    systems="gb,gbc",
+                )
+            forged = self._forge_kct(valid, exheader_mutator=mut)
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                mod.verify_kct_bytes(forged)
+
+        # 4. Malformed 8-byte SAC slot padding/bytes: leading NUL, embedded NUL, trailing space, non-printable.
+        bad_slots = [
+            (b"\x00ps:ps\x00\x00", "NUL"),
+            (b"\x00am:net\x00", "NUL"),
+            (b"foo\x00bar\x00", "NUL"),
+            (b"am:net \x00", "invalid byte"),
+            (b"ps:ps \x00\x00", "invalid byte"),
+            (b" ps:ps\x00\x00", "invalid byte"),
+            (b"ps:ps\x7f\x00\x00", "invalid byte"),
+            (b"ps:ps\x80\x00\x00", "invalid byte"),
+            (b"ps:ps\n\x00\x00", "invalid byte"),
+        ]
+        for raw_slot, expected_err in bad_slots:
+            def put_slot(e: bytearray, slot=raw_slot) -> None:
+                e[0x250 + 8 * 8 : 0x250 + 9 * 8] = slot
+                e[0x650 + 8 * 8 : 0x650 + 9 * 8] = slot
+
+            raw_ex = bytearray(build_synthetic_exheader())
+            put_slot(raw_ex)
+            cxi = build_synthetic_cxi(bytes(raw_ex), blz_code)
+            with self.assertRaisesRegex(ValueError, expected_err):
+                mod.pack_kct_bytes_from_image(
+                    cxi,
+                    core="gambatte",
+                    core_ver=2,
+                    ra_rev=SAMPLE_RA_REV,
+                    core_rev=SAMPLE_CORE_REV,
+                    license_tag="GPL-2.0",
+                    systems="gb,gbc",
+                )
+            forged = self._forge_kct(valid, exheader_mutator=put_slot)
+            with self.assertRaisesRegex(ValueError, expected_err):
+                mod.verify_kct_bytes(forged)
+
+        # 5. Exact 8-byte non-NUL-terminated printable ASCII service name accepted.
+        cxi_full8 = build_synthetic_cxi(
+            build_synthetic_exheader(services=["APT:U", "dsp::DSP", "12345678", "ps:ps"]),
+            blz_code,
+        )
+        packed_full8 = mod.pack_kct_bytes_from_image(
+            cxi_full8,
+            core="gambatte",
+            core_ver=2,
+            ra_rev=SAMPLE_RA_REV,
+            core_rev=SAMPLE_CORE_REV,
+            license_tag="GPL-2.0",
+            systems="gb,gbc",
+        )
+        info_full8 = mod.verify_kct_bytes(packed_full8)
+        self.assertEqual(info_full8.meta["sac_services"], "12345678,APT:U,dsp::DSP,ps:ps")
+
+        # 6. RSF validator also rejects wildcards, duplicates, and missing UseOnSD.
+        rsf_orig = (ROOT / "templates" / "way_a.rsf").read_text(encoding="utf-8")
+        mod.common.validate_hardened_rsf_text(rsf_orig, "way_a.rsf")
+        for label, bad_rsf, err_re in (
+            ("am:*", rsf_orig.replace("- soc:U\n", "- am:*\n"), "wildcard"),
+            ("*", rsf_orig.replace("- soc:U\n", "- *\n"), "wildcard"),
+            ("duplicate", rsf_orig.replace("- soc:U\n", "- ps:ps\n"), "duplicate"),
+            ("UseOnSD=false", rsf_orig.replace("UseOnSD                 : true", "UseOnSD                 : false"), "UseOnSD"),
+        ):
+            with self.subTest(rsf_case=label), self.assertRaisesRegex(ValueError, err_re):
+                mod.common.validate_hardened_rsf_text(bad_rsf, label)
+
+    def test_exheader_sdapp_romfs_normalized_slots_and_bounds_rejected(self):
+        mod = load_pack_module()
+        valid, blz_code = self._make_valid_kct(mod)
+
+        # 1. Missing SDApplication (0x00D = 0x01 without 0x02)
+        cxi_no_sd = build_synthetic_cxi(build_synthetic_exheader(sci_flags=0x01), blz_code)
+        with self.assertRaisesRegex(ValueError, "SDApplication"):
+            mod.pack_kct_bytes_from_image(
+                cxi_no_sd,
+                core="gambatte",
+                core_ver=2,
+                ra_rev=SAMPLE_RA_REV,
+                core_rev=SAMPLE_CORE_REV,
+                license_tag="GPL-2.0",
+                systems="gb,gbc",
+            )
+        forged_no_sd = self._forge_kct(valid, exheader_mutator=lambda e: e.__setitem__(0x0D, 0x01))
+        with self.assertRaisesRegex(ValueError, "SDApplication"):
+            mod.verify_kct_bytes(forged_no_sd)
+
+        # 2. NOT_USE_ROMFS set in ACI (0x24F) or AccessDesc (0x64F)
+        for offset in (0x24F, 0x64F):
+            for attr_val in (0x01, 0x03):
+                raw_ex = bytearray(build_synthetic_exheader())
+                raw_ex[offset] = attr_val
+                cxi_no_romfs = build_synthetic_cxi(bytes(raw_ex), blz_code)
+                with self.assertRaisesRegex(ValueError, "NOT_USE_ROMFS"):
+                    mod.pack_kct_bytes_from_image(
+                        cxi_no_romfs,
+                        core="gambatte",
+                        core_ver=2,
+                        ra_rev=SAMPLE_RA_REV,
+                        core_rev=SAMPLE_CORE_REV,
+                        license_tag="GPL-2.0",
+                        systems="gb,gbc",
+                    )
+                forged_no_romfs = self._forge_kct(
+                    valid, exheader_mutator=lambda e, o=offset, v=attr_val: e.__setitem__(o, v)
+                )
+                with self.assertRaisesRegex(ValueError, "NOT_USE_ROMFS"):
+                    mod.verify_kct_bytes(forged_no_romfs)
+
+        # Bit 1 (0x02) alone without NOT_USE_ROMFS bit 0 must still be accepted.
+        forged_ext_attr = self._forge_kct(
+            valid,
+            exheader_mutator=lambda e: (e.__setitem__(0x24F, 0x02), e.__setitem__(0x64F, 0x02)),
+        )
+        mod.verify_kct_bytes(forged_ext_attr)
+
+        # 3. Non-zero normalized ExHeader template fields rejected in verify_kct_bytes
+        nonzero_cases = [
+            (0x000, b"TESTAPP\x00", "Process Name"),
+            (0x1C0, struct.pack("<Q", 0x10000), "SaveDataSize"),
+            (0x1C8, struct.pack("<Q", 0x000400000F123400), "Jump ID"),
+            (0x200, struct.pack("<Q", 0x000400000F123400), "ACI Program ID"),
+            (0x400, b"\xaa" * 16, "AccessDesc"),
+            (0x500, b"\xbb" * 16, "AccessDesc"),
+            (0x600, struct.pack("<Q", 0x000400000F123400), "AccessDesc Program ID"),
+        ]
+        for off, payload, label in nonzero_cases:
+            forged = self._forge_kct(
+                valid,
+                exheader_mutator=lambda e, o=off, p=payload: e.__setitem__(slice(o, o + len(p)), p),
+            )
+            with self.assertRaisesRegex(ValueError, label):
+                mod.verify_kct_bytes(forged)
+
+        # 4. Truncated 1024-byte ExHeader (without AccessDesc) rejected in verify_kct_bytes
+        meta_len = struct.unpack_from("<I", valid, 0x18)[0]
+        meta_bytes = valid[0x60 : 0x60 + meta_len]
+        exhdr_1024 = valid[0x60 + meta_len : 0x60 + meta_len + 0x400]
+        hdr_1024 = bytearray(valid[:0x60])
+        struct.pack_into("<I", hdr_1024, 0x08, mod.FLAG_BLZ_COMPRESSED)
+        struct.pack_into("<I", hdr_1024, 0x14, 0x400)
+        hdr_1024[0x40:0x60] = hashlib.sha256(exhdr_1024).digest()
+        kct_1024 = bytes(hdr_1024) + meta_bytes + exhdr_1024 + blz_code
+        with self.assertRaisesRegex(ValueError, "HAS_EXHEADER_ACDESC|2048"):
+            mod.verify_kct_bytes(kct_1024)
+
+        # 5. Metadata sac_services mismatch / duplicate / unsorted and core_ver mismatch / non-canonical rejected
+        bad_meta_sac = meta_bytes.replace(b"ps:ps", b"ps:ps,ps:ps")
+        forged_dup_meta = self._forge_kct(valid, meta_bytes_override=bad_meta_sac)
+        with self.assertRaisesRegex(ValueError, "sac_services|duplicate"):
+            mod.verify_kct_bytes(forged_dup_meta)
+
+        bad_meta_mismatch = meta_bytes.replace(b",soc:U", b"")
+        forged_mismatch_meta = self._forge_kct(valid, meta_bytes_override=bad_meta_mismatch)
+        with self.assertRaisesRegex(ValueError, "sac_services"):
+            mod.verify_kct_bytes(forged_mismatch_meta)
+
+        bad_meta_unsorted = meta_bytes.replace(b"APT:U,cfg:u", b"cfg:u,APT:U")
+        forged_unsorted_meta = self._forge_kct(valid, meta_bytes_override=bad_meta_unsorted)
+        with self.assertRaisesRegex(ValueError, "sorted"):
+            mod.verify_kct_bytes(forged_unsorted_meta)
+
+        for bad_ver_line in (b"core_ver=+2\n", b"core_ver=02\n", b"core_ver=3\n"):
+            bad_meta_ver = meta_bytes.replace(b"core_ver=2\n", bad_ver_line)
+            forged_ver_meta = self._forge_kct(valid, meta_bytes_override=bad_meta_ver)
+            with self.assertRaisesRegex(ValueError, "core_ver"):
+                mod.verify_kct_bytes(forged_ver_meta)
+
+        # 6. Oversized code_blz_size (> 32 MiB) and code_raw_size (> 64 MiB) rejected
+        oversized_blz = bytearray(valid)
+        struct.pack_into("<I", oversized_blz, 0x10, 32 * 1024 * 1024 + 1)
+        with self.assertRaisesRegex(ValueError, "code_blz_size|exceeds"):
+            mod.verify_kct_bytes(bytes(oversized_blz))
+
+        oversized_raw = bytearray(valid)
+        struct.pack_into("<I", oversized_raw, 0x0C, 64 * 1024 * 1024 + 1)
+        with self.assertRaisesRegex(ValueError, "code_raw_size|exceeds"):
+            mod.verify_kct_bytes(bytes(oversized_raw))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -79,13 +79,46 @@ def load_cores_map(cores_tsv: Path) -> dict[str, dict[str, str]]:
 
 
 def validate_hardened_rsf_text(text: str, source_name: str = "RSF") -> None:
-    """Enforce Way A RSF safety invariants: EnableCompress=true, ps:ps present, am:net absent."""
+    """Enforce RSF safety invariants: EnableCompress, UseOnSD, ps:ps present, no am:net or wildcards."""
     if not re.search(r"^\s*EnableCompress\s*:\s*true(?:\s|#|$)", text, re.MULTILINE):
         raise ValueError(f"{source_name}: EnableCompress must be true")
-    if not re.search(r"^\s*-\s*ps:ps(?:\s|#|$)", text, re.MULTILINE):
+    if not re.search(r"^\s*UseOnSD\s*:\s*true(?:\s|#|$)", text, re.MULTILINE):
+        raise ValueError(f"{source_name}: UseOnSD must be true")
+
+    services: list[str] = []
+    seen: set[str] = set()
+    in_sac = False
+    sac_indent = 0
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if stripped == "ServiceAccessControl:":
+            in_sac = True
+            sac_indent = indent
+            continue
+        if in_sac:
+            if stripped.startswith("-") and indent >= sac_indent:
+                svc = stripped[1:].strip()
+                if "*" in svc:
+                    raise ValueError(
+                        f"{source_name}: ServiceAccessControl contains forbidden wildcard '*': {svc!r}"
+                    )
+                if svc == "am:net":
+                    raise ValueError(f"{source_name}: ServiceAccessControl must exclude '- am:net'")
+                if svc in seen:
+                    raise ValueError(f"{source_name}: duplicate ServiceAccessControl entry: {svc!r}")
+                seen.add(svc)
+                services.append(svc)
+            else:
+                in_sac = False
+
+    if "ps:ps" not in seen:
         raise ValueError(f"{source_name}: ServiceAccessControl must include '- ps:ps'")
-    if re.search(r"^\s*-\s*am:net(?:\s|#|$)", text, re.MULTILINE):
-        raise ValueError(f"{source_name}: ServiceAccessControl must exclude '- am:net'")
+    if len(services) > 34:
+        raise ValueError(f"{source_name}: ServiceAccessControl exceeds 34 services ({len(services)})")
 
 
 def hash_patch_series(patches_dir: Path) -> str:

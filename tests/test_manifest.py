@@ -41,6 +41,17 @@ def load_pack_module():
     return mod
 
 
+def load_manifest_module():
+    path = ROOT / "scripts" / "build_manifest.py"
+    spec = importlib.util.spec_from_file_location("scripts.build_manifest", path)
+    if spec is None or spec.loader is None:
+        raise AssertionError(f"cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["scripts.build_manifest"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 class TestBuildManifest(unittest.TestCase):
     def _make_sample_kct(
         self,
@@ -278,6 +289,114 @@ class TestBuildManifest(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(res.returncode, 0)
+
+    def test_manifest_rejects_unsafe_filenames_and_noncanonical_rows(self):
+        manifest_mod = load_manifest_module()
+
+        # 1. Safe vs unsafe .kct filenames
+        self.assertTrue(manifest_mod.is_safe_kct_name("gambatte.kct"))
+        self.assertTrue(manifest_mod.is_safe_kct_name("genesis_plus_gx.kct"))
+        for bad_name in (
+            "..kct",
+            ".hidden.kct",
+            ".kct",
+            "foo..bar.kct",
+            "../gambatte.kct",
+            "dir/gambatte.kct",
+            "GAMBATTE.kct",
+            "gambatte.bin",
+            "",
+        ):
+            self.assertFalse(
+                manifest_mod.is_safe_kct_name(bad_name),
+                f"unsafe filename unexpectedly accepted: {bad_name!r}",
+            )
+
+        valid_gb = self._make_sample_kct(
+            core="gambatte",
+            core_ver=2,
+            ra_rev=SAMPLE_RA_REV,
+            core_rev=GAMBATTE_REV,
+            license_tag="GPL-2.0",
+            systems="gb,gbc",
+        )
+
+        # 2. Dotfile / ..kct present in kct_dir rejected during build
+        for bad_file in ("..kct", ".hidden.kct"):
+            with tempfile.TemporaryDirectory() as tmp:
+                kct_dir = Path(tmp) / "kct"
+                kct_dir.mkdir()
+                (kct_dir / "gambatte.kct").write_bytes(valid_gb)
+                (kct_dir / bad_file).write_bytes(valid_gb)
+                with self.assertRaisesRegex(ValueError, "unsafe"):
+                    manifest_mod.build_manifest_text(
+                        kct_dir=kct_dir,
+                        cores_tsv=CORES_TSV,
+                        ra_rev=SAMPLE_RA_REV,
+                        signed_at=1700000000,
+                    )
+
+        # 3. Verify round-trip valid manifest and reject every malformed / non-canonical row mutation
+        with tempfile.TemporaryDirectory() as tmp:
+            kct_dir = Path(tmp) / "kct"
+            kct_dir.mkdir()
+            (kct_dir / "gambatte.kct").write_bytes(valid_gb)
+            good_text = manifest_mod.build_manifest_text(
+                kct_dir=kct_dir,
+                cores_tsv=CORES_TSV,
+                ra_rev=SAMPLE_RA_REV,
+                signed_at=1700000000,
+                patches_dir=PATCHES_DIR,
+            )
+
+        manifest_mod.verify_manifest_text(good_text)
+
+        good_lines = good_text.splitlines()
+        core_cols = good_lines[4].split("\t")
+
+        def rebuild_with_core_cols(new_cols: list[str]) -> str:
+            lines = list(good_lines)
+            lines[4] = "\t".join(new_cols)
+            return "\n".join(lines) + "\n"
+
+        # Leading '+' in flags, core_ver, raw_bytes, packed_bytes, signed_at, bounds, ordering
+        code_blz_val = int(core_cols[7].split(";")[1].split("=")[1])
+        bad_manifests = [
+            ("path=..kct", good_text.replace("path=gambatte.kct;", "path=..kct;")),
+            ("path=.hidden.kct", good_text.replace("path=gambatte.kct;", "path=.hidden.kct;")),
+            ("path mismatch", good_text.replace("path=gambatte.kct;", "path=fceumm.kct;")),
+            ("packed_bytes < overhead + code_blz", rebuild_with_core_cols(core_cols[:4] + ["1"] + core_cols[5:])),
+            (
+                "packed_bytes missing 1B meta",
+                rebuild_with_core_cols(core_cols[:4] + [str(96 + 2048 + code_blz_val)] + core_cols[5:]),
+            ),
+            (
+                "packed_bytes > max meta + overhead + code_blz",
+                rebuild_with_core_cols(core_cols[:4] + [str(96 + 4097 + 2048 + code_blz_val)] + core_cols[5:]),
+            ),
+            (
+                "code_blz_bytes > 32 MiB",
+                good_text.replace(
+                    f"code_blz_bytes={code_blz_val};",
+                    f"code_blz_bytes={32 * 1024 * 1024 + 1};",
+                ),
+            ),
+            ("flags + prefix", rebuild_with_core_cols(core_cols[:6] + ["0x+0011"] + core_cols[7:])),
+            ("flags uppercase", rebuild_with_core_cols(core_cols[:6] + ["0x001A"] + core_cols[7:])),
+            ("flags missing acdesc", rebuild_with_core_cols(core_cols[:6] + ["0x0001"] + core_cols[7:])),
+            ("flags missing blz", rebuild_with_core_cols(core_cols[:6] + ["0x0010"] + core_cols[7:])),
+            ("core_ver + prefix", rebuild_with_core_cols(core_cols[:5] + ["+2"] + core_cols[6:])),
+            ("core_ver leading zero", rebuild_with_core_cols(core_cols[:5] + ["02"] + core_cols[6:])),
+            ("raw_bytes + prefix", rebuild_with_core_cols(core_cols[:3] + [f"+{core_cols[3]}"] + core_cols[4:])),
+            ("raw_bytes > 64 MiB", rebuild_with_core_cols(core_cols[:3] + [str(64 * 1024 * 1024 + 1)] + core_cols[4:])),
+            ("signed_at + prefix", good_text.replace("1700000000", "+1700000000")),
+            ("duplicate core row", good_text + good_lines[4] + "\n"),
+            ("unsorted core rows", good_text + good_lines[4].replace("gambatte", "fceumm") + "\n"),
+            ("CRLF ending", good_text.replace("\n", "\r\n")),
+        ]
+        for label, bad_text in bad_manifests:
+            with self.subTest(case=label), self.assertRaises(ValueError, msg=f"expected rejection for {label}"):
+                manifest_mod.verify_manifest_text(bad_text)
 
 
 if __name__ == "__main__":

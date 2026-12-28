@@ -11,6 +11,7 @@ sub-512 KiB peak RAM streaming CIA assembly on Nintendo 3DS.
 import argparse
 import hashlib
 import importlib.util
+import re
 import shutil
 import struct
 import subprocess
@@ -42,6 +43,9 @@ KCT_FORMAT_VERSION = 1
 KCT_HEADER_FMT = "<4sHHIIIIII32s32s"
 KCT_HEADER_SIZE = struct.calcsize(KCT_HEADER_FMT)  # 96 bytes (0x60)
 MAX_META_LEN = 4096
+MAX_CODE_BLZ_SIZE = 32 * 1024 * 1024
+MAX_CODE_RAW_SIZE = 64 * 1024 * 1024
+CANONICAL_POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
 
 FLAG_BLZ_COMPRESSED = 0x0000_0001
 FLAG_NEW_3DS_ONLY = 0x0000_0002
@@ -75,9 +79,22 @@ NCCH_EXEFS_OFFSET_AT = 0x1A0
 EXHDR_SCI_SIZE = 0x400
 EXHDR_FULL_SIZE = 0x800
 EXHDR_SCI_FLAGS_AT = 0x0D
+EXHDR_FLAG_COMPRESS_EXEFS_CODE = 0x01
+EXHDR_FLAG_SD_APPLICATION = 0x02
+EXHDR_ACI_OTHER_ATTRS_AT = 0x24F
+EXHDR_ACDESC_OTHER_ATTRS_AT = 0x64F
+EXHDR_ATTR_NOT_USE_ROMFS = 0x01
 EXHDR_SERVICES_AT = 0x250
 EXHDR_ACDESC_SERVICES_AT = 0x650
 EXHDR_SERVICE_SLOTS = 34
+EXHDR_NORMALIZED_ZERO_RANGES = (
+    (0x000, 0x008, "Process Name"),
+    (0x1C0, 0x1C8, "SaveDataSize"),
+    (0x1C8, 0x1D0, "Jump ID"),
+    (0x200, 0x208, "ACI Program ID"),
+    (0x400, 0x600, "AccessDesc RSA signature and NCCH pubkey"),
+    (0x600, 0x608, "AccessDesc Program ID"),
+)
 
 
 @dataclass(frozen=True)
@@ -117,8 +134,8 @@ def decompress_blz(blob: bytes) -> bytes:
             f"invalid BLZ footer: hdr_len={hdr_len}, buf_top={buf_top}, len={len(blob)}"
         )
     raw_len = len(blob) + inc_size
-    if raw_len > 64 * 1024 * 1024:
-        raise ValueError(f"BLZ decompressed size {raw_len} exceeds 64 MiB safety cap")
+    if raw_len > MAX_CODE_RAW_SIZE:
+        raise ValueError(f"BLZ decompressed size {raw_len} exceeds {MAX_CODE_RAW_SIZE} byte safety cap")
     prefix_len = len(blob) - buf_top
     out = bytearray(raw_len)
     out[:prefix_len] = blob[:prefix_len]
@@ -155,25 +172,71 @@ def decompress_blz(blob: bytes) -> bytes:
     return bytes(out)
 
 
+def validate_sac_service_name(name: str, *, context: str = "ServiceAccessControl") -> None:
+    """Validate one SAC service name: 1..=8 printable non-space ASCII bytes, no '*', no 'am:net'."""
+    if not name or len(name) > 8:
+        raise ValueError(f"{context} entry length out of range 1..=8: {name!r}")
+    for ch in name:
+        code = ord(ch)
+        if not (0x21 <= code <= 0x7E):
+            raise ValueError(f"{context} entry contains invalid byte 0x{code:02x}: {name!r}")
+    if "*" in name:
+        raise ValueError(f"{context} contains forbidden wildcard '*': {name!r}")
+    if name == "am:net":
+        raise ValueError(f"{context} contains forbidden 'am:net' service")
+
+
 def extract_sac_services(exheader: bytes, base_offset: int) -> list[str]:
-    """Read non-empty 8-byte ASCII service names from an ExHeader SAC table."""
+    """Read and strictly validate 8-byte ASCII service names from an ExHeader SAC table."""
+    if base_offset < 0 or base_offset + EXHDR_SERVICE_SLOTS * 8 > len(exheader):
+        raise ValueError(f"ExHeader SAC base offset 0x{base_offset:x} out of range")
     services: list[str] = []
+    seen_names: set[str] = set()
+    seen_empty = False
     for idx in range(EXHDR_SERVICE_SLOTS):
         slot = exheader[base_offset + idx * 8 : base_offset + (idx + 1) * 8]
-        if any(slot):
-            name = slot.split(b"\x00", 1)[0].decode("ascii", errors="strict")
-            services.append(name)
+        if slot == b"\x00" * 8:
+            seen_empty = True
+            continue
+        if seen_empty:
+            raise ValueError(
+                f"ExHeader ServiceAccessControl has non-empty slot {idx} after empty slot"
+            )
+        seen_nul = False
+        chars = bytearray()
+        for b in slot:
+            if b == 0:
+                seen_nul = True
+            else:
+                if seen_nul:
+                    raise ValueError(
+                        f"ExHeader ServiceAccessControl slot {idx} has non-NUL byte after NUL padding"
+                    )
+                if not (0x21 <= b <= 0x7E):
+                    raise ValueError(
+                        f"ExHeader ServiceAccessControl slot {idx} contains invalid byte 0x{b:02x}"
+                    )
+                chars.append(b)
+        name = chars.decode("ascii")
+        if "*" in name:
+            raise ValueError(
+                f"ExHeader ServiceAccessControl slot {idx} contains forbidden wildcard '*': {name!r}"
+            )
+        if name in seen_names:
+            raise ValueError(f"ExHeader ServiceAccessControl contains duplicate entry {name!r}")
+        seen_names.add(name)
+        services.append(name)
     return services
 
 
 def validate_exheader_safety(exheader: bytes, require_compressed: bool = True) -> list[str]:
-    """Validate ExHeader SCI flags and ServiceAccessControl invariants, returning sorted services."""
-    if len(exheader) not in (EXHDR_SCI_SIZE, EXHDR_FULL_SIZE):
-        raise ValueError(f"unexpected ExHeader length: {len(exheader)}")
+    """Validate ExHeader SCI flags, storage attributes, and SAC invariants, returning sorted services."""
+    if len(exheader) != EXHDR_FULL_SIZE:
+        raise ValueError(f"unexpected ExHeader length: {len(exheader)} (expected {EXHDR_FULL_SIZE})")
 
     sci_flags = exheader[EXHDR_SCI_FLAGS_AT]
-    is_compressed = bool(sci_flags & 0x01)
-    is_sd_app = bool(sci_flags & 0x02)
+    is_compressed = bool(sci_flags & EXHDR_FLAG_COMPRESS_EXEFS_CODE)
+    is_sd_app = bool(sci_flags & EXHDR_FLAG_SD_APPLICATION)
     if require_compressed and not is_compressed:
         raise ValueError(
             f"ExHeader SCI flags 0x{sci_flags:02x} missing CompressExefsCode (0x01) for BLZ .code"
@@ -181,36 +244,49 @@ def validate_exheader_safety(exheader: bytes, require_compressed: bool = True) -
     if not is_sd_app:
         raise ValueError(f"ExHeader SCI flags 0x{sci_flags:02x} missing SDApplication (0x02)")
 
+    if exheader[EXHDR_ACI_OTHER_ATTRS_AT] & EXHDR_ATTR_NOT_USE_ROMFS:
+        raise ValueError("ExHeader ACI storage attributes set forbidden NOT_USE_ROMFS (0x24F & 0x01)")
+    if exheader[EXHDR_ACDESC_OTHER_ATTRS_AT] & EXHDR_ATTR_NOT_USE_ROMFS:
+        raise ValueError(
+            "ExHeader AccessDesc storage attributes set forbidden NOT_USE_ROMFS (0x64F & 0x01)"
+        )
+
     aci_services = extract_sac_services(exheader, EXHDR_SERVICES_AT)
-    if "ps:ps" not in aci_services:
-        raise ValueError("ExHeader ACI ServiceAccessControl missing required 'ps:ps' service")
-    if "am:net" in aci_services:
-        raise ValueError("ExHeader ACI ServiceAccessControl contains forbidden 'am:net' service")
+    acdesc_services = extract_sac_services(exheader, EXHDR_ACDESC_SERVICES_AT)
+    for label, svc_list in (("ACI", aci_services), ("AccessDesc", acdesc_services)):
+        for svc in svc_list:
+            validate_sac_service_name(svc, context=f"ExHeader {label} ServiceAccessControl")
+        if "ps:ps" not in svc_list:
+            raise ValueError(
+                f"ExHeader {label} ServiceAccessControl missing required 'ps:ps' service"
+            )
 
-    if len(exheader) == EXHDR_FULL_SIZE:
-        acdesc_services = extract_sac_services(exheader, EXHDR_ACDESC_SERVICES_AT)
-        if "ps:ps" not in acdesc_services:
-            raise ValueError("ExHeader AccessDesc ServiceAccessControl missing required 'ps:ps'")
-        if "am:net" in acdesc_services:
-            raise ValueError("ExHeader AccessDesc ServiceAccessControl contains forbidden 'am:net'")
-        if sorted(acdesc_services) != sorted(aci_services):
-            raise ValueError("ExHeader ACI and AccessDesc service lists disagree")
+    aci_sorted = sorted(aci_services)
+    acdesc_sorted = sorted(acdesc_services)
+    if acdesc_sorted != aci_sorted:
+        raise ValueError("ExHeader ACI and AccessDesc service lists disagree")
 
-    return sorted(aci_services)
+    return aci_sorted
+
+
+def validate_normalized_exheader(exheader: bytes) -> None:
+    """Require SaveDataSize and every per-game template slot in a packed ExHeader to be zeroed."""
+    if len(exheader) != EXHDR_FULL_SIZE:
+        raise ValueError(f"unexpected ExHeader length: {len(exheader)} (expected {EXHDR_FULL_SIZE})")
+    for start, end, label in EXHDR_NORMALIZED_ZERO_RANGES:
+        if any(exheader[start:end]):
+            raise ValueError(
+                f"ExHeader template {label} (0x{start:03x}..0x{end:03x}) must be zeroed"
+            )
 
 
 def normalize_exheader_template(exheader: bytes) -> bytes:
     """Zero per-game Title ID, Process Name, SaveDataSize, and dummy AccessDesc RSA slots."""
-    if len(exheader) not in (EXHDR_SCI_SIZE, EXHDR_FULL_SIZE):
+    if len(exheader) != EXHDR_FULL_SIZE:
         raise ValueError(f"cannot normalize ExHeader of length {len(exheader)}")
     buf = bytearray(exheader)
-    buf[0x000:0x008] = bytes(8)  # Process Name
-    buf[0x1C0:0x1C8] = bytes(8)  # SaveData Size = 0
-    buf[0x1C8:0x1D0] = bytes(8)  # Jump ID
-    buf[0x200:0x208] = bytes(8)  # ACI Program ID
-    if len(buf) == EXHDR_FULL_SIZE:
-        buf[0x400:0x600] = bytes(0x200)  # AccessDesc RSA signature + NCCH pubkey
-        buf[0x600:0x608] = bytes(8)  # AccessDesc Program ID
+    for start, end, _label in EXHDR_NORMALIZED_ZERO_RANGES:
+        buf[start:end] = bytes(end - start)
     return bytes(buf)
 
 
@@ -267,6 +343,10 @@ def extract_exheader_and_code_from_ncch(ncch: bytes) -> tuple[bytes, bytes]:
             continue
         if ef_data + off + size > ef_end or size == 0:
             raise ValueError("NCCH ExeFS .code entry out of bounds or empty")
+        if size > MAX_CODE_BLZ_SIZE:
+            raise ValueError(
+                f"NCCH ExeFS .code size {size} exceeds {MAX_CODE_BLZ_SIZE} byte limit"
+            )
         blob = ncch[ef_data + off : ef_data + off + size]
         expected_hash = ncch[ef_base + 0xC0 + (9 - idx) * 32 : ef_base + 0xC0 + (10 - idx) * 32]
         if hashlib.sha256(blob).digest() != expected_hash:
@@ -336,6 +416,23 @@ def decode_and_validate_metadata(raw: bytes) -> dict[str, str]:
         raise ValueError(f"invalid license tag: {meta['license']!r}")
     if not common.SYSTEMS_RE.match(meta["systems"]):
         raise ValueError(f"invalid systems list: {meta['systems']!r}")
+    if not CANONICAL_POS_INT_RE.match(meta["core_ver"]) or not (1 <= int(meta["core_ver"]) <= 65535):
+        raise ValueError(f"invalid metadata core_ver: {meta['core_ver']!r}")
+
+    sac_list = meta["sac_services"].split(",")
+    if not sac_list or len(sac_list) > EXHDR_SERVICE_SLOTS:
+        raise ValueError(f"invalid metadata sac_services count: {len(sac_list)}")
+    prev_svc = ""
+    for svc in sac_list:
+        validate_sac_service_name(svc, context="metadata sac_services")
+        if prev_svc:
+            if svc == prev_svc:
+                raise ValueError(f"metadata sac_services contains duplicate entry {svc!r}")
+            if svc < prev_svc:
+                raise ValueError(f"metadata sac_services not strictly sorted at {svc!r}")
+        prev_svc = svc
+    if "ps:ps" not in sac_list:
+        raise ValueError("metadata sac_services missing required 'ps:ps'")
     return meta
 
 
@@ -361,9 +458,15 @@ def pack_kct_bytes_from_image(
     services = validate_exheader_safety(raw_exheader, require_compressed=True)
     exheader = normalize_exheader_template(raw_exheader)
 
+    if len(code_blz) == 0 or len(code_blz) > MAX_CODE_BLZ_SIZE:
+        raise ValueError(
+            f"code_blz_size {len(code_blz)} out of range 1..={MAX_CODE_BLZ_SIZE}"
+        )
     code_raw = decompress_blz(code_blz)
-    if len(code_raw) == 0:
-        raise ValueError("decompressed .code payload is empty")
+    if len(code_raw) == 0 or len(code_raw) > MAX_CODE_RAW_SIZE:
+        raise ValueError(
+            f"code_raw_size {len(code_raw)} out of range 1..={MAX_CODE_RAW_SIZE}"
+        )
 
     flags = FLAG_BLZ_COMPRESSED | FLAG_HAS_EXHEADER_ACDESC | flags_extra
     meta = {
@@ -426,17 +529,26 @@ def verify_kct_bytes(data: bytes, *, check_blz: bool = True) -> KctInfo:
     if flags & ~VALID_FLAGS_MASK:
         raise ValueError(f"unknown flag bits set: 0x{flags:08x}")
     if not (flags & FLAG_BLZ_COMPRESSED):
-        raise ValueError("Way A KCT1 container must set BLZ_COMPRESSED flag")
+        raise ValueError("KCT1 container must set BLZ_COMPRESSED flag")
+    if not (flags & FLAG_HAS_EXHEADER_ACDESC):
+        raise ValueError("KCT1 container must set HAS_EXHEADER_ACDESC flag")
 
-    expected_exhdr_sz = EXHDR_FULL_SIZE if (flags & FLAG_HAS_EXHEADER_ACDESC) else EXHDR_SCI_SIZE
-    if exheader_sci_size != expected_exhdr_sz:
+    if exheader_sci_size != EXHDR_FULL_SIZE:
         raise ValueError(
-            f"exheader_sci_size {exheader_sci_size} inconsistent with flags 0x{flags:08x}"
+            f"exheader_sci_size must be {EXHDR_FULL_SIZE}, got {exheader_sci_size}"
         )
     if meta_len == 0 or meta_len > MAX_META_LEN:
         raise ValueError(f"meta_len {meta_len} out of range 1..={MAX_META_LEN}")
     if code_raw_size == 0 or code_blz_size == 0:
         raise ValueError("code_raw_size and code_blz_size must be non-zero")
+    if code_raw_size > MAX_CODE_RAW_SIZE:
+        raise ValueError(
+            f"code_raw_size {code_raw_size} exceeds {MAX_CODE_RAW_SIZE} byte limit"
+        )
+    if code_blz_size > MAX_CODE_BLZ_SIZE:
+        raise ValueError(
+            f"code_blz_size {code_blz_size} exceeds {MAX_CODE_BLZ_SIZE} byte limit"
+        )
 
     expected_total = KCT_HEADER_SIZE + meta_len + exheader_sci_size + code_blz_size
     if len(data) < expected_total:
@@ -462,6 +574,7 @@ def verify_kct_bytes(data: bytes, *, check_blz: bool = True) -> KctInfo:
         raise ValueError("code_sha256 mismatch")
 
     services = validate_exheader_safety(exheader, require_compressed=True)
+    validate_normalized_exheader(exheader)
     if meta["sac_services"] != ",".join(services):
         raise ValueError("metadata sac_services does not match ExHeader ServiceAccessControl")
 
