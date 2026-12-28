@@ -295,8 +295,7 @@ def verify_manifest_text(text: str) -> dict[str, object]:
             raise ValueError(f"manifest:{lineno}: invalid extra o3ds_ok {extra_map['o3ds_ok']!r}")
         if bool(flags & pack_kct.FLAG_NEW_3DS_ONLY) != (extra_map["o3ds_ok"] == "0"):
             raise ValueError(f"manifest:{lineno}: NEW_3DS_ONLY disagrees with o3ds_ok")
-        if not common.SYSTEMS_RE.match(extra_map["systems"]):
-            raise ValueError(f"manifest:{lineno}: invalid extra systems {extra_map['systems']!r}")
+        common.validate_systems_list(extra_map["systems"], context=f"manifest:{lineno} extra systems")
 
         cores.append(
             {

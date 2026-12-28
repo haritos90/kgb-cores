@@ -405,8 +405,7 @@ def decode_and_validate_metadata(raw: bytes) -> dict[str, str]:
         raise ValueError(f"invalid core_rev commit hash: {meta['core_rev']!r}")
     if meta["license"] not in common.ALLOWED_LICENSES:
         raise ValueError(f"invalid license tag: {meta['license']!r}")
-    if not common.SYSTEMS_RE.match(meta["systems"]):
-        raise ValueError(f"invalid systems list: {meta['systems']!r}")
+    common.validate_systems_list(meta["systems"], context="metadata systems")
     if not CANONICAL_POS_INT_RE.match(meta["core_ver"]) or not (1 <= int(meta["core_ver"]) <= 65535):
         raise ValueError(f"invalid metadata core_ver: {meta['core_ver']!r}")
 
@@ -441,6 +440,7 @@ def pack_kct_bytes_from_image(
     """Extract ExHeader + pre-BLZ `.code` from CIA/CXI bytes and pack a verified `KCT1` container."""
     if not (1 <= core_ver <= 65535):
         raise ValueError(f"core_ver must be 1..=65535, got {core_ver}")
+    common.validate_systems_list(systems, context="systems")
     if flags_extra & ~(FLAG_NEW_3DS_ONLY | FLAG_USES_SVCHAX | FLAG_EXTENDED_MEM_80MB):
         raise ValueError(f"invalid extra flags: 0x{flags_extra:x}")
 

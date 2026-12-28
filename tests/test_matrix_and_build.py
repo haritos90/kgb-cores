@@ -85,6 +85,8 @@ class TestCoresMatrixAndBuildScript(unittest.TestCase):
 
             self.assertTrue(row["display_name"].strip())
             self.assertRegex(row["systems"], SYSTEM_KEY_RE)
+            sys_parts = row["systems"].split(",")
+            self.assertEqual(len(sys_parts), len(set(sys_parts)), f"{core}: duplicate systems {row['systems']!r}")
             self.assertTrue(
                 row["upstream_repo"].startswith("https://github.com/"),
                 f"{core}: upstream_repo must be https://github.com/...",

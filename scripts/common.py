@@ -27,6 +27,19 @@ def is_valid_sac_byte(byte: int) -> bool:
     return byte in SAC_ALLOWED_BYTES
 
 
+def validate_systems_list(systems: str, *, context: str = "systems") -> list[str]:
+    """Validate comma-separated canonical system keys with no duplicates."""
+    if not SYSTEMS_RE.match(systems):
+        raise ValueError(f"{context}: invalid systems list: {systems!r}")
+    parts = systems.split(",")
+    seen: set[str] = set()
+    for part in parts:
+        if part in seen:
+            raise ValueError(f"{context}: duplicate system key {part!r} in {systems!r}")
+        seen.add(part)
+    return parts
+
+
 def validate_sac_service_name(name: str, *, context: str = "ServiceAccessControl") -> None:
     """Validate one SAC service name: 1..=8 ASCII `[A-Za-z0-9:_-]` bytes, no '*', no 'am:*'."""
     if not name or len(name) > 8:

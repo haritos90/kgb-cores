@@ -813,6 +813,32 @@ class TestKctContainerAndPacker(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "invalid byte|character"):
                     mod.common.validate_hardened_rsf_text(bad_rsf, f"rsf-{bad_svc}")
 
+    def test_duplicate_system_keys_rejected_on_pack_and_verify(self):
+        mod = load_pack_module()
+        valid, blz_code = self._make_valid_kct(mod)
+        cxi = build_synthetic_cxi(build_synthetic_exheader(), blz_code)
+
+        for bad_systems in ("gb,gb", "gb,gbc,gb", "nes,fds,nes"):
+            with self.subTest(systems=bad_systems), self.assertRaisesRegex(ValueError, "duplicate"):
+                mod.pack_kct_bytes_from_image(
+                    cxi,
+                    core="gambatte",
+                    core_ver=2,
+                    ra_rev=SAMPLE_RA_REV,
+                    core_rev=SAMPLE_CORE_REV,
+                    license_tag="GPL-2.0",
+                    systems=bad_systems,
+                )
+
+        meta_len = struct.unpack_from("<I", valid, 0x18)[0]
+        meta_bytes = valid[0x60 : 0x60 + meta_len]
+        forged_dup_sys = self._forge_kct(
+            valid,
+            meta_bytes_override=meta_bytes.replace(b"systems=gb,gbc\n", b"systems=gb,gb\n"),
+        )
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            mod.verify_kct_bytes(forged_dup_sys)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

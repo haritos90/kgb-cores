@@ -394,6 +394,7 @@ class TestBuildManifest(unittest.TestCase):
             ("signed_at leading zero", good_text.replace("1700000000", "01700000000")),
             ("signed_at + prefix", good_text.replace("1700000000", "+1700000000")),
             ("duplicate core row", good_text + good_lines[4] + "\n"),
+            ("duplicate system keys", good_text.replace("systems=gb,gbc", "systems=gb,gb")),
             ("unsorted core rows", good_text + good_lines[4].replace("gambatte", "fceumm") + "\n"),
             ("CRLF ending", good_text.replace("\n", "\r\n")),
         ]
