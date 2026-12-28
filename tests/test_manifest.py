@@ -389,6 +389,9 @@ class TestBuildManifest(unittest.TestCase):
             ("core_ver leading zero", rebuild_with_core_cols(core_cols[:5] + ["02"] + core_cols[6:])),
             ("raw_bytes + prefix", rebuild_with_core_cols(core_cols[:3] + [f"+{core_cols[3]}"] + core_cols[4:])),
             ("raw_bytes > 64 MiB", rebuild_with_core_cols(core_cols[:3] + [str(64 * 1024 * 1024 + 1)] + core_cols[4:])),
+            ("signed_at zero", good_text.replace("1700000000", "0")),
+            ("signed_at negative", good_text.replace("1700000000", "-1")),
+            ("signed_at leading zero", good_text.replace("1700000000", "01700000000")),
             ("signed_at + prefix", good_text.replace("1700000000", "+1700000000")),
             ("duplicate core row", good_text + good_lines[4] + "\n"),
             ("unsorted core rows", good_text + good_lines[4].replace("gambatte", "fceumm") + "\n"),
@@ -397,6 +400,42 @@ class TestBuildManifest(unittest.TestCase):
         for label, bad_text in bad_manifests:
             with self.subTest(case=label), self.assertRaises(ValueError, msg=f"expected rejection for {label}"):
                 manifest_mod.verify_manifest_text(bad_text)
+
+        # 4. build_manifest_text and CLI reject signed_at <= 0.
+        with tempfile.TemporaryDirectory() as tmp:
+            kct_dir = Path(tmp) / "kct"
+            kct_dir.mkdir()
+            (kct_dir / "gambatte.kct").write_bytes(valid_gb)
+            for bad_ts in (0, -1):
+                with self.subTest(signed_at=bad_ts), self.assertRaisesRegex(ValueError, "signed_at"):
+                    manifest_mod.build_manifest_text(
+                        kct_dir=kct_dir,
+                        cores_tsv=CORES_TSV,
+                        ra_rev=SAMPLE_RA_REV,
+                        signed_at=bad_ts,
+                    )
+            cli = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(MANIFEST_SCRIPT),
+                    "--kct-dir",
+                    str(kct_dir),
+                    "--cores-tsv",
+                    str(CORES_TSV),
+                    "--ra-rev",
+                    SAMPLE_RA_REV,
+                    "--signed-at",
+                    "0",
+                    "--out",
+                    str(Path(tmp) / "out.tsv"),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(cli.returncode, 0, "CLI must reject --signed-at 0")
 
 
 if __name__ == "__main__":

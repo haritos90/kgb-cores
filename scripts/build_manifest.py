@@ -36,7 +36,6 @@ pack_kct = _load_sibling("pack_kct")
 
 INDEX_HEADER = "kind\tkey\tsha256\traw_bytes\tpacked_bytes\tcore_ver\tflags\textra"
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-CANONICAL_UINT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 CANONICAL_POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
 CANONICAL_FLAGS_RE = re.compile(r"^0x[0-9a-f]{4}$")
 MIN_PACKED_OVERHEAD = pack_kct.KCT_HEADER_SIZE + 1 + pack_kct.EXHDR_FULL_SIZE
@@ -209,7 +208,7 @@ def verify_manifest_text(text: str) -> dict[str, object]:
                 if sha256_s != str(common.SCHEMA_VERSION) or extra != "":
                     raise ValueError(f"manifest:{lineno}: invalid schema_version meta row")
             elif key == "signed_at":
-                if not CANONICAL_UINT_RE.match(sha256_s) or extra != "":
+                if not CANONICAL_POS_INT_RE.match(sha256_s) or extra != "":
                     raise ValueError(f"manifest:{lineno}: invalid signed_at meta row {sha256_s!r}")
             elif key == "ra_rev":
                 if not common.COMMIT40_RE.match(sha256_s):
@@ -330,8 +329,8 @@ def build_manifest_text(
     """Verify all `.kct` containers under `kct_dir` and render deterministic `cores.index.tsv`."""
     if not common.COMMIT40_RE.match(ra_rev):
         raise ValueError(f"invalid --ra-rev SHA (expected 40 lowercase hex chars): {ra_rev!r}")
-    if signed_at < 0:
-        raise ValueError(f"signed_at must be non-negative: {signed_at}")
+    if signed_at <= 0:
+        raise ValueError(f"signed_at must be a positive integer: {signed_at}")
     if not kct_dir.is_dir():
         raise ValueError(f"kct directory not found: {kct_dir}")
 
