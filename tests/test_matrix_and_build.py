@@ -200,6 +200,137 @@ class TestCoresMatrixAndBuildScript(unittest.TestCase):
                 )
                 self.assertNotEqual(res2.returncode, 0, f"unsafe RSF with {bad_svc} must be rejected")
 
+    def test_build_core_nested_makefile_runs_in_subdir_and_locates_archive(self):
+        # 1. Dry-run for fbneo must invoke make in src/burner/libretro with -f Makefile.
+        env = dict(os.environ)
+        env["JOBS"] = "2"
+        env["RA_DIR"] = "/opt/src/RetroArch"
+        env["CORE_DIR"] = "/opt/src/fbneo"
+        env["OUT_DIR"] = "/opt/out/fbneo"
+        dry = subprocess.run(
+            ["bash", str(BUILD_SCRIPT), "--core", "fbneo", "--dry-run"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(dry.returncode, 0, msg=dry.stderr)
+        self.assertIn(
+            "step_core: nice make -C /opt/src/fbneo/src/burner/libretro -j2 -f Makefile platform=ctr",
+            dry.stdout,
+        )
+        self.assertIn(
+            "core_archive=/opt/src/fbneo/src/burner/libretro/fbneo_libretro_ctr.a",
+            dry.stdout,
+        )
+
+        # 2. Real execution with nested makefile locates archive in build dir and falls back to CORE_DIR.
+        for archive_mode in ("subdir", "root_fallback"):
+            with self.subTest(archive_mode=archive_mode), tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                ra_dir = tmp_dir / "RetroArch"
+                core_dir = tmp_dir / "fbneo"
+                out_dir = tmp_dir / "out"
+                bin_dir = tmp_dir / "bin"
+                for d in (ra_dir, core_dir / "src" / "burner" / "libretro", bin_dir):
+                    d.mkdir(parents=True)
+
+                git_env = dict(os.environ)
+                git_env.update(
+                    {
+                        "GIT_AUTHOR_NAME": "Test",
+                        "GIT_AUTHOR_EMAIL": "test@example.com",
+                        "GIT_COMMITTER_NAME": "Test",
+                        "GIT_COMMITTER_EMAIL": "test@example.com",
+                    }
+                )
+                subprocess.run(["git", "-C", str(ra_dir), "init", "-q"], check=True, env=git_env)
+                (ra_dir / "Makefile.ctr").write_text("# stub\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(ra_dir), "add", "."], check=True, env=git_env)
+                subprocess.run(["git", "-C", str(ra_dir), "commit", "-q", "-m", "base"], check=True, env=git_env)
+                ra_base = subprocess.check_output(
+                    ["git", "-C", str(ra_dir), "rev-parse", "HEAD"], text=True
+                ).strip()
+                for idx in range(5):
+                    (ra_dir / f"p{idx}.txt").write_text(f"{idx}\n", encoding="utf-8")
+                    subprocess.run(["git", "-C", str(ra_dir), "add", "."], check=True, env=git_env)
+                    subprocess.run(["git", "-C", str(ra_dir), "commit", "-q", "-m", f"p{idx}"], check=True, env=git_env)
+
+                subprocess.run(["git", "-C", str(core_dir), "init", "-q"], check=True, env=git_env)
+                (core_dir / "src" / "burner" / "libretro" / "Makefile").write_text("# stub\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(core_dir), "add", "."], check=True, env=git_env)
+                subprocess.run(["git", "-C", str(core_dir), "commit", "-q", "-m", "core"], check=True, env=git_env)
+                core_rev = subprocess.check_output(
+                    ["git", "-C", str(core_dir), "rev-parse", "HEAD"], text=True
+                ).strip()
+
+                make_log = tmp_dir / "make.log"
+                fake_make = bin_dir / "make"
+                fake_make.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    f'printf "%s\\n" "$*" >> "{make_log}"\n'
+                    'cdir=""; mfile=""\n'
+                    'while [ "$#" -gt 0 ]; do\n'
+                    '  case "$1" in\n'
+                    '    -C) cdir=$2; shift 2 ;;\n'
+                    '    -f) mfile=$2; shift 2 ;;\n'
+                    '    *) shift ;;\n'
+                    '  esac\n'
+                    'done\n'
+                    'if [ "$mfile" = "Makefile.ctr" ]; then\n'
+                    '  [ -f "$cdir/libretro_ctr.a" ] || { echo "missing libretro_ctr.a" >&2; exit 1; }\n'
+                    '  printf "ELF" > "$cdir/retroarch_3ds.elf"\n'
+                    'else\n'
+                    '  [ "$mfile" = "Makefile" ] || { echo "expected basename Makefile, got $mfile" >&2; exit 1; }\n'
+                    f'  if [ "{archive_mode}" = "subdir" ]; then\n'
+                    '    printf "SUBDIR_ARCHIVE" > "$cdir/fbneo_libretro_ctr.a"\n'
+                    '  else\n'
+                    f'    printf "ROOT_ARCHIVE" > "{core_dir}/fbneo_libretro_ctr.a"\n'
+                    '  fi\n'
+                    'fi\n',
+                    encoding="utf-8",
+                )
+                fake_make.chmod(0o755)
+
+                fake_python = bin_dir / "fake_python"
+                fake_python.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+                fake_python.chmod(0o755)
+
+                run_env = dict(os.environ)
+                run_env.update(
+                    {
+                        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                        "RA_BASE_COMMIT": ra_base,
+                        "CORE_REV": core_rev,
+                        "PYTHON": str(fake_python),
+                    }
+                )
+                res = subprocess.run(
+                    [
+                        "bash",
+                        str(BUILD_SCRIPT),
+                        "--core",
+                        "fbneo",
+                        "--ra-dir",
+                        str(ra_dir),
+                        "--core-dir",
+                        str(core_dir),
+                        "--out-dir",
+                        str(out_dir),
+                        "--skip-patch",
+                    ],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    env=run_env,
+                )
+                self.assertEqual(res.returncode, 0, msg=f"{res.stderr}\n{res.stdout}")
+                log_lines = make_log.read_text(encoding="utf-8").splitlines()
+                self.assertIn(f"-C {core_dir / 'src' / 'burner' / 'libretro'} -j2 -f Makefile platform=ctr", log_lines[0])
+                expected_blob = b"SUBDIR_ARCHIVE" if archive_mode == "subdir" else b"ROOT_ARCHIVE"
+                self.assertEqual((ra_dir / "libretro_ctr.a").read_bytes(), expected_blob)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

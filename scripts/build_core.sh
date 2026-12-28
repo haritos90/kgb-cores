@@ -122,7 +122,14 @@ CORE_REV_EFFECTIVE=${CORE_REV_OVERRIDE:-"$ROW_CORE_REV"}
 RA_DIR=${RA_DIR:-"$REPO_ROOT/work/RetroArch"}
 CORE_DIR=${CORE_DIR:-"$REPO_ROOT/work/$ROW_CORE"}
 OUT_DIR=${OUT_DIR:-"$REPO_ROOT/out/$ROW_CORE"}
-CORE_ARCHIVE=${CORE_LIB:-"$CORE_DIR/${ROW_CORE}_libretro_ctr.a"}
+CORE_MAKEFILE_DIR=$(dirname "$CORE_MAKEFILE")
+CORE_MAKEFILE_NAME=$(basename "$CORE_MAKEFILE")
+if [ "$CORE_MAKEFILE_DIR" = "." ] || [ -z "$CORE_MAKEFILE_DIR" ]; then
+  CORE_BUILD_DIR="$CORE_DIR"
+else
+  CORE_BUILD_DIR="$CORE_DIR/$CORE_MAKEFILE_DIR"
+fi
+CORE_ARCHIVE=${CORE_LIB:-"$CORE_BUILD_DIR/${ROW_CORE}_libretro_ctr.a"}
 
 # Pruned, hardened RetroArch 3DS flags (keeps -O3, RGUI, PNG badges, networking, RetroSSL, rcheevos).
 RA_MAKE_FLAGS=(
@@ -223,7 +230,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "rsf=$RSF_PATH"
   echo "patches=${#PATCH_FILES[@]}"
   if [ -z "$CORE_LIB" ]; then
-    echo "step_core: nice make -C $CORE_DIR -j$JOBS -f $CORE_MAKEFILE $CORE_MAKE_FLAGS"
+    echo "step_core: nice make -C $CORE_BUILD_DIR -j$JOBS -f $CORE_MAKEFILE_NAME $CORE_MAKE_FLAGS"
+    echo "core_archive=$CORE_ARCHIVE"
   else
     echo "step_core: prebuilt $CORE_ARCHIVE"
   fi
@@ -283,7 +291,31 @@ if [ -z "$CORE_LIB" ]; then
     exit 1
   fi
   read -r -a CORE_FLAGS_ARR <<< "$CORE_MAKE_FLAGS"
-  nice make -C "$CORE_DIR" "-j$JOBS" -f "$CORE_MAKEFILE" "${CORE_FLAGS_ARR[@]}"
+  nice make -C "$CORE_BUILD_DIR" "-j$JOBS" -f "$CORE_MAKEFILE_NAME" "${CORE_FLAGS_ARR[@]}"
+fi
+
+if [ -z "$CORE_LIB" ]; then
+  if [ -f "$CORE_BUILD_DIR/${ROW_CORE}_libretro_ctr.a" ]; then
+    CORE_ARCHIVE="$CORE_BUILD_DIR/${ROW_CORE}_libretro_ctr.a"
+  elif [ "$CORE_BUILD_DIR" != "$CORE_DIR" ] && [ -f "$CORE_DIR/${ROW_CORE}_libretro_ctr.a" ]; then
+    CORE_ARCHIVE="$CORE_DIR/${ROW_CORE}_libretro_ctr.a"
+  else
+    matches=()
+    for candidate in "$CORE_BUILD_DIR"/*_libretro_ctr.a; do
+      [ -f "$candidate" ] && matches+=("$candidate")
+    done
+    if [ "${#matches[@]}" -eq 1 ]; then
+      CORE_ARCHIVE="${matches[0]}"
+    elif [ "$CORE_BUILD_DIR" != "$CORE_DIR" ]; then
+      matches=()
+      for candidate in "$CORE_DIR"/*_libretro_ctr.a; do
+        [ -f "$candidate" ] && matches+=("$candidate")
+      done
+      if [ "${#matches[@]}" -eq 1 ]; then
+        CORE_ARCHIVE="${matches[0]}"
+      fi
+    fi
+  fi
 fi
 
 if [ ! -f "$CORE_ARCHIVE" ]; then
