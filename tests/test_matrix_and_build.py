@@ -101,7 +101,7 @@ class TestCoresMatrixAndBuildScript(unittest.TestCase):
             self.assertIn(row["license"], ALLOWED_LICENSES)
             self.assertIn(row["o3ds_ok"], ("0", "1"))
             self.assertIn(row["n3ds_ok"], ("0", "1"))
-            self.assertEqual(row["n3ds_ok"], "1", f"{core}: Way A templates must support N3DS")
+            self.assertEqual(row["n3ds_ok"], "1", f"{core}: core templates must support N3DS")
             self.assertIn(row["ra_supported"], ("0", "1"))
             ver = int(row["core_ver"])
             self.assertTrue(1 <= ver <= 65535, f"{core}: core_ver out of u16 range: {ver}")
@@ -188,7 +188,7 @@ class TestCoresMatrixAndBuildScript(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
 
         with tempfile.TemporaryDirectory() as tmp:
-            orig = (ROOT / "templates" / "way_a.rsf").read_text(encoding="utf-8")
+            orig = (ROOT / "templates" / "core_template.rsf").read_text(encoding="utf-8")
             for bad_svc in ("am:net", "am:u", "am:sys"):
                 bad_rsf = Path(tmp) / f"unsafe_{bad_svc.replace(':', '_')}.rsf"
                 bad_rsf.write_text(orig.replace("- soc:U\n", f"- {bad_svc}\n"), encoding="utf-8")

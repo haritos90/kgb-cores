@@ -22,8 +22,9 @@ FORBIDDEN_PATTERNS = (
     ("internal decision ID", re.compile(r"\b" + "decision" + r"-\d+\b", re.IGNORECASE)),
     ("internal finding ID", re.compile(r"\b" + "finding" + r"-\d+\b", re.IGNORECASE)),
     ("internal card ID", re.compile(r"\b" + "q-" + r"[a-z0-9]{6}\b")),
-    ("private workspace path", re.compile(r"local/" + "hub3d")),
-    ("private ledger path", re.compile(r"\b" + "backlog" + r"/")),
+    ("private workspace path", re.compile(r"local/\x68\x75\x62\x33\x64")),
+    ("private ledger path", re.compile(r"\b\x62\x61\x63\x6b\x6c\x6f\x67/")),
+    ("internal design jargon", re.compile(r"\b(?:Way [A-E]|way_[a-e])\b|Way[A-E](?=[A-Z]|$)")),
 )
 
 LAZY_CELL_RE = re.compile(r"^(?:same|as above|see above|ditto|as \d+)$", re.IGNORECASE)
@@ -57,6 +58,9 @@ class TestRepositoryHygiene(unittest.TestCase):
                 continue
             text = path.read_text(encoding="utf-8")
             rel = path.relative_to(ROOT).as_posix()
+            for label, pattern in FORBIDDEN_PATTERNS:
+                if pattern.search(rel):
+                    hits.append(f"{rel}:0: {label} (path)")
             for lineno, line in enumerate(text.splitlines(), start=1):
                 for label, pattern in FORBIDDEN_PATTERNS:
                     if pattern.search(line):
@@ -134,6 +138,20 @@ class TestRepositoryHygiene(unittest.TestCase):
         self.assertRegex(text, r"python3 -m venv\b")
         self.assertRegex(text, r"/bin/pip\S*\s+install\b[^\n]*\bruff==\d+\.\d+\.\d+")
         self.assertNotRegex(text, r"python3 -m pip install\b")
+
+    def test_forbidden_patterns_catch_synthetic_leaks(self):
+        samples = (
+            "local/" + bytes.fromhex("6875623364").decode("ascii") + "/agents",
+            bytes.fromhex("6261636b6c6f67").decode("ascii") + "/tasks",
+            "Way " + "A template",
+            "templates/" + "way_" + "a.rsf",
+            "Test" + "Way" + "ARsf",
+        )
+        for sample in samples:
+            self.assertTrue(
+                any(pat.search(sample) for _, pat in FORBIDDEN_PATTERNS),
+                msg=f"forbidden patterns missed synthetic leak: {sample!r}",
+            )
 
 
 if __name__ == "__main__":

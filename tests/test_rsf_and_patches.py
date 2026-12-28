@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Safety assertions for templates/way_a.rsf and RetroArch patch series."""
+"""Safety assertions for templates/core_template.rsf and RetroArch patch series."""
 
 import re
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-RSF_PATH = ROOT / "templates" / "way_a.rsf"
+RSF_PATH = ROOT / "templates" / "core_template.rsf"
 PATCH_DIR = ROOT / "patches" / "retroarch"
 EXPECTED_BASE_COMMIT = "25c29457b6d21076e1c79d9b3b07d63945a24301"
 
@@ -44,9 +44,9 @@ def parse_rsf_sections(text: str) -> tuple[dict[str, str], list[str], dict[str, 
     return scalars, services, svcs
 
 
-class TestWayARsfAndPatches(unittest.TestCase):
+class TestCoreTemplateRsfAndPatches(unittest.TestCase):
     def test_rsf_exists_and_enforces_hardened_safety_invariants(self):
-        self.assertTrue(RSF_PATH.is_file(), "templates/way_a.rsf missing")
+        self.assertTrue(RSF_PATH.is_file(), "templates/core_template.rsf missing")
         text = RSF_PATH.read_text(encoding="utf-8")
         scalars, services, svcs = parse_rsf_sections(text)
 
@@ -64,7 +64,7 @@ class TestWayARsfAndPatches(unittest.TestCase):
             all(not svc.startswith("am:") for svc in services),
             "no am:* Application Manager service may appear in ServiceAccessControl",
         )
-        self.assertNotRegex(text, r"\bam:[A-Za-z0-9:_-]+", "no am:* service may appear in way_a.rsf")
+        self.assertNotRegex(text, r"\bam:[A-Za-z0-9:_-]+", "no am:* service may appear in core_template.rsf")
         self.assertLessEqual(len(services), 34, f"3DS SAC allows at most 34 services, got {len(services)}")
         self.assertEqual(len(services), len(set(services)), "duplicate service in ServiceAccessControl")
         self.assertEqual(svcs.get("Backdoor"), 123, "Backdoor: 123 needed for dynarec cores")

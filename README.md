@@ -8,7 +8,7 @@ Reproducible build scripts, RetroArch 3DS patch series, hardened RSF template, d
 | --- | --- |
 | [`cores.tsv`](cores.tsv) | Authoritative core build matrix covering upstream repos, build flags, hardware compatibility, RetroAchievements support, licenses, and monotonic `core_ver` revisions |
 | [`patches/retroarch/`](patches/retroarch/) | Five verified `git format-patch` commits on top of RetroArch `25c29457b6d21076e1c79d9b3b07d63945a24301` plus the ordered `series` file |
-| [`templates/way_a.rsf`](templates/way_a.rsf) | Hardened 3DS RSF template enabling pre-computed NCCH BLZ compression (`EnableCompress: true`), granting `ps:ps` for TLS RNG, and excluding all `am:` Application Manager services |
+| [`templates/core_template.rsf`](templates/core_template.rsf) | Hardened 3DS RSF template enabling pre-computed NCCH BLZ compression (`EnableCompress: true`), granting `ps:ps` for TLS RNG, and excluding all `am:` Application Manager services |
 | [`schemas/kct.md`](schemas/kct.md) | Byte-level binary specification for `KCT1` `.kct` core template containers and `cores.index.tsv` signed manifests |
 | [`scripts/build_core.sh`](scripts/build_core.sh) | Reproducible core builder with `--dry-run` validation and environment overrides (`-O3` preserved, dead features pruned at compile time) |
 | [`scripts/pack_kct.py`](scripts/pack_kct.py) | Deterministic `.kct` packer, verifier, inspector, and unpacker accepting `makerom`-built `.cia`/`.cxi` or `.elf` + `.rsf` inputs |

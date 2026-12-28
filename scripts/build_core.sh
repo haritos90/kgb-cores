@@ -11,7 +11,7 @@ set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 CORES_TSV=${CORES_TSV:-"$REPO_ROOT/cores.tsv"}
-RSF_PATH=${RSF_PATH:-"$REPO_ROOT/templates/way_a.rsf"}
+RSF_PATH=${RSF_PATH:-"$REPO_ROOT/templates/core_template.rsf"}
 PATCH_DIR=${PATCH_DIR:-"$REPO_ROOT/patches/retroarch"}
 RA_BASE_COMMIT=${RA_BASE_COMMIT:-"$(tr -d '[:space:]' < "$PATCH_DIR/BASE_COMMIT")"}
 PYTHON=${PYTHON:-python3}
@@ -37,7 +37,7 @@ Options:
   --core-dir <dir>    Core checkout directory (default: work/<core>)
   --core-lib <file>   Prebuilt <core>_libretro_ctr.a (skips core compile)
   --out-dir <dir>     Output directory (default: out/<core>)
-  --rsf <file>        Hardened RSF template (default: templates/way_a.rsf)
+  --rsf <file>        Hardened RSF template (default: templates/core_template.rsf)
   --cores-tsv <file>  Core matrix path (default: cores.tsv)
   --jobs <n>          Parallel make jobs (default: 2)
   --skip-patch        Assume patches/retroarch/ are already applied in --ra-dir

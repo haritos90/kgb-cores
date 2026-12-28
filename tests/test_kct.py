@@ -596,8 +596,8 @@ class TestKctContainerAndPacker(unittest.TestCase):
         self.assertEqual(info_full8.meta["sac_services"], "12345678,APT:U,dsp::DSP,ps:ps")
 
         # 6. RSF validator also rejects wildcards, duplicates, and missing UseOnSD.
-        rsf_orig = (ROOT / "templates" / "way_a.rsf").read_text(encoding="utf-8")
-        mod.common.validate_hardened_rsf_text(rsf_orig, "way_a.rsf")
+        rsf_orig = (ROOT / "templates" / "core_template.rsf").read_text(encoding="utf-8")
+        mod.common.validate_hardened_rsf_text(rsf_orig, "core_template.rsf")
         for label, bad_rsf, err_re in (
             ("am:*", rsf_orig.replace("- soc:U\n", "- am:*\n"), "wildcard"),
             ("*", rsf_orig.replace("- soc:U\n", "- *\n"), "wildcard"),
@@ -722,7 +722,7 @@ class TestKctContainerAndPacker(unittest.TestCase):
     def test_sac_all_am_services_and_invalid_chars_rejected(self):
         mod = load_pack_module()
         valid, blz_code = self._make_valid_kct(mod)
-        rsf_orig = (ROOT / "templates" / "way_a.rsf").read_text(encoding="utf-8")
+        rsf_orig = (ROOT / "templates" / "core_template.rsf").read_text(encoding="utf-8")
 
         # Valid [A-Za-z0-9:_-] service names are accepted.
         cxi_ok = build_synthetic_cxi(
