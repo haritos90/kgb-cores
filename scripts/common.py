@@ -114,8 +114,10 @@ def load_cores_map(cores_tsv: Path) -> dict[str, dict[str, str]]:
     return by_core
 
 
-def validate_hardened_rsf_text(text: str, source_name: str = "RSF") -> None:
-    """Enforce RSF safety invariants: EnableCompress, UseOnSD, ps:ps present, no am:* or invalid SAC."""
+def validate_hardened_rsf_text(
+    text: str, source_name: str = "RSF", *, allow_backdoor: bool = False
+) -> None:
+    """Enforce RSF safety invariants: EnableCompress, UseOnSD, ps:ps present, no am:*, gated Backdoor."""
     if not re.search(r"^\s*EnableCompress\s*:\s*true(?:\s|#|$)", text, re.MULTILINE):
         raise ValueError(f"{source_name}: EnableCompress must be true")
     if not re.search(r"^\s*UseOnSD\s*:\s*true(?:\s|#|$)", text, re.MULTILINE):
@@ -125,6 +127,9 @@ def validate_hardened_rsf_text(text: str, source_name: str = "RSF") -> None:
     seen: set[str] = set()
     in_sac = False
     sac_indent = 0
+    in_svc = False
+    svc_indent = 0
+    has_backdoor = False
     for raw in text.splitlines():
         line = raw.split("#", 1)[0].rstrip()
         if not line.strip():
@@ -134,6 +139,12 @@ def validate_hardened_rsf_text(text: str, source_name: str = "RSF") -> None:
         if stripped == "ServiceAccessControl:":
             in_sac = True
             sac_indent = indent
+            in_svc = False
+            continue
+        if stripped == "SystemCallAccess:":
+            in_svc = True
+            svc_indent = indent
+            in_sac = False
             continue
         if in_sac:
             if stripped.startswith("-") and indent >= sac_indent:
@@ -143,13 +154,82 @@ def validate_hardened_rsf_text(text: str, source_name: str = "RSF") -> None:
                     raise ValueError(f"{source_name}: duplicate ServiceAccessControl entry: {svc!r}")
                 seen.add(svc)
                 services.append(svc)
-            else:
-                in_sac = False
+                continue
+            in_sac = False
+        if in_svc:
+            if ":" in stripped and indent > svc_indent:
+                svc_name, svc_num = (part.strip() for part in stripped.split(":", 1))
+                try:
+                    num = int(svc_num, 0)
+                except ValueError:
+                    num = -1
+                if svc_name == "Backdoor" or num == 123:
+                    has_backdoor = True
+                continue
+            in_svc = False
 
     if "ps:ps" not in seen:
         raise ValueError(f"{source_name}: ServiceAccessControl must include '- ps:ps'")
     if len(services) > 34:
         raise ValueError(f"{source_name}: ServiceAccessControl exceeds 34 services ({len(services)})")
+    if has_backdoor and not allow_backdoor:
+        raise ValueError(f"{source_name}: Backdoor (SVC 0x7B) is only allowed when APP_USE_SVCHAX=1")
+
+
+def render_rsf_for_core(
+    rsf_text: str, *, uses_svchax: bool, source_name: str = "RSF"
+) -> str:
+    """Render an RSF template with Backdoor: 123 (SVC 0x7B) present iff `uses_svchax` is True."""
+    validate_hardened_rsf_text(rsf_text, source_name, allow_backdoor=True)
+    lines = rsf_text.splitlines(keepends=True)
+    out: list[str] = []
+    in_svc = False
+    svc_indent = 0
+    entry_indent = "    "
+    has_backdoor = False
+    last_svc_out_idx: int | None = None
+
+    for raw in lines:
+        code = raw.split("#", 1)[0].rstrip()
+        stripped = code.strip()
+        indent = len(code) - len(code.lstrip(" ")) if stripped else 0
+
+        if stripped == "SystemCallAccess:":
+            in_svc = True
+            svc_indent = indent
+            out.append(raw)
+            continue
+
+        if in_svc and stripped:
+            if ":" in stripped and indent > svc_indent:
+                entry_indent = " " * indent
+                svc_name, svc_num = (part.strip() for part in stripped.split(":", 1))
+                try:
+                    num = int(svc_num, 0)
+                except ValueError:
+                    num = -1
+                if svc_name == "Backdoor" or num == 123:
+                    if not uses_svchax:
+                        continue
+                    has_backdoor = True
+                out.append(raw)
+                last_svc_out_idx = len(out) - 1
+                continue
+            in_svc = False
+
+        out.append(raw)
+
+    if uses_svchax and not has_backdoor:
+        if last_svc_out_idx is None:
+            raise ValueError(f"{source_name}: missing SystemCallAccess section for Backdoor: 123")
+        newline = "\n"
+        if not out[last_svc_out_idx].endswith("\n"):
+            out[last_svc_out_idx] += newline
+        out.insert(last_svc_out_idx + 1, f"{entry_indent}Backdoor: 123{newline}")
+
+    rendered = "".join(out)
+    validate_hardened_rsf_text(rendered, source_name, allow_backdoor=uses_svchax)
+    return rendered
 
 
 def hash_patch_series(patches_dir: Path) -> str:

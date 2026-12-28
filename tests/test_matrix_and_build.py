@@ -171,8 +171,10 @@ class TestCoresMatrixAndBuildScript(unittest.TestCase):
             if "APP_USE_SVCHAX=1" in row["ctr_flags"].split():
                 self.assertIn("APP_USE_SVCHAX=1", out)
                 self.assertIn("--uses-svchax", out)
+                self.assertIn("svchax_backdoor=1", out)
             else:
                 self.assertNotIn("--uses-svchax", out)
+                self.assertIn("svchax_backdoor=0", out)
 
             if row["o3ds_ok"] == "0":
                 self.assertIn("--new3ds-only", out)
@@ -201,6 +203,26 @@ class TestCoresMatrixAndBuildScript(unittest.TestCase):
                     text=True,
                 )
                 self.assertNotEqual(res2.returncode, 0, f"unsafe RSF with {bad_svc} must be rejected")
+
+            backdoor_rsf = Path(tmp) / "with_backdoor.rsf"
+            backdoor_rsf.write_text(
+                orig.replace("    WaitSynchronizationN: 37\n", "    WaitSynchronizationN: 37\n    Backdoor: 123\n"),
+                encoding="utf-8",
+            )
+            res_gb = subprocess.run(
+                ["bash", str(BUILD_SCRIPT), "--core", "gambatte", "--rsf", str(backdoor_rsf), "--dry-run"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_gb.returncode, 0, "non-svchax core must reject RSF with Backdoor: 123")
+            res_pico = subprocess.run(
+                ["bash", str(BUILD_SCRIPT), "--core", "picodrive", "--rsf", str(backdoor_rsf), "--dry-run"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_pico.returncode, 0, f"svchax core must accept Backdoor RSF: {res_pico.stderr}")
 
     def test_build_core_nested_makefile_runs_in_subdir_and_locates_archive(self):
         # 1. Dry-run for fbneo must invoke make in src/burner/libretro with -f Makefile.

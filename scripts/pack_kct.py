@@ -600,6 +600,7 @@ def build_cxi_from_elf(
     makerom_bin: str,
     system_mode: str,
     system_mode_ext: str,
+    uses_svchax: bool = False,
 ) -> bytes:
     """Invoke makerom to produce an intermediate NCCH/CXI with pre-BLZ `.code` and ExHeader."""
     if not elf_path.is_file():
@@ -607,7 +608,9 @@ def build_cxi_from_elf(
     if not rsf_path.is_file():
         raise ValueError(f"RSF file not found: {rsf_path}")
     rsf_text = rsf_path.read_text(encoding="utf-8")
-    common.validate_hardened_rsf_text(rsf_text, str(rsf_path))
+    rendered_rsf_text = common.render_rsf_for_core(
+        rsf_text, uses_svchax=uses_svchax, source_name=str(rsf_path)
+    )
 
     resolved_makerom = shutil.which(makerom_bin) if "/" not in makerom_bin else makerom_bin
     if not resolved_makerom or not Path(resolved_makerom).is_file():
@@ -618,6 +621,8 @@ def build_cxi_from_elf(
         romfs_dir = tmp_dir / "romfs"
         romfs_dir.mkdir()
         (romfs_dir / "kgb-template.txt").write_text("schema=1\n", encoding="utf-8")
+        rendered_rsf = tmp_dir / "rendered.rsf"
+        rendered_rsf.write_text(rendered_rsf_text, encoding="utf-8")
         out_cxi = tmp_dir / "template.cxi"
         cmd = [
             resolved_makerom,
@@ -626,7 +631,7 @@ def build_cxi_from_elf(
             "-o",
             str(out_cxi),
             "-rsf",
-            str(rsf_path),
+            str(rendered_rsf),
             "-elf",
             str(elf_path),
             "-DAPP_TITLE=KGBCORE",
@@ -690,6 +695,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
             makerom_bin=args.makerom,
             system_mode=args.system_mode or row.get("system_mode", "64MB"),
             system_mode_ext=args.system_mode_ext or row.get("system_mode_ext", "124MB"),
+            uses_svchax=bool(flags_extra & FLAG_USES_SVCHAX),
         )
 
     blob = pack_kct_bytes_from_image(

@@ -178,14 +178,20 @@ RA_MAKE_FLAGS=(
 )
 
 PACK_EXTRA_FLAGS=()
+USES_SVCHAX=0
 if [ "$CTR_FLAGS" != "-" ] && [ -n "$CTR_FLAGS" ]; then
   read -r -a EXTRA_CTR_ARR <<< "$CTR_FLAGS"
   for flag in "${EXTRA_CTR_ARR[@]}"; do
     RA_MAKE_FLAGS+=("$flag")
     if [ "$flag" = "APP_USE_SVCHAX=1" ]; then
+      USES_SVCHAX=1
       PACK_EXTRA_FLAGS+=("--uses-svchax")
     fi
   done
+fi
+if [ "$USES_SVCHAX" -eq 0 ] && grep -Eq '^[[:space:]]*Backdoor[[:space:]]*:' "$RSF_PATH"; then
+  echo "error: RSF must NOT enable Backdoor (SVC 0x7B) for non-svchax core '$ROW_CORE' ($RSF_PATH)" >&2
+  exit 1
 fi
 if [ "$O3DS_OK" = "0" ]; then
   PACK_EXTRA_FLAGS+=("--new3ds-only")
@@ -228,6 +234,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "ra_base_commit=$RA_BASE_COMMIT"
   echo "core_rev=$CORE_REV_EFFECTIVE"
   echo "rsf=$RSF_PATH"
+  echo "svchax_backdoor=$USES_SVCHAX"
   echo "patches=${#PATCH_FILES[@]}"
   if [ -z "$CORE_LIB" ]; then
     echo "step_core: nice make -C $CORE_BUILD_DIR -j$JOBS -f $CORE_MAKEFILE_NAME $CORE_MAKE_FLAGS"

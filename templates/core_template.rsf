@@ -135,7 +135,7 @@ AccessControlInfo:
     UnmapMemoryBlock: 32
     WaitSynchronization1: 36
     WaitSynchronizationN: 37
-    Backdoor: 123
+    # Backdoor: 123 (enabled only when APP_USE_SVCHAX=1)
 
   # Service List
   # Maximum 34 services (32 if firmware is prior to 9.6.0)
