@@ -1,15 +1,15 @@
 core	display_name	systems	upstream_repo	core_rev	core_makefile	core_make_flags	system_mode	system_mode_ext	ctr_flags	license	o3ds_ok	n3ds_ok	ra_supported	core_ver
 gambatte	Gambatte	gb,gbc	https://github.com/libretro/gambatte-libretro	c0d68b5558324305da54bd5d1a31af66c4b0bf5a	Makefile.libretro	platform=ctr	64MB	124MB	-	GPL-2.0	1	1	1	2
-fceumm	FCEUmm	nes,fds	https://github.com/libretro/libretro-fceumm	unpinned	Makefile.libretro	platform=ctr	64MB	124MB	-	GPL-2.0	1	1	1	1
-quicknes	QuickNES	nes	https://github.com/libretro/QuickNES_Core	unpinned	Makefile	platform=ctr	64MB	124MB	-	LGPL-2.1	1	1	1	1
-snes9x2010	Snes9x 2010	snes	https://github.com/libretro/snes9x2010	unpinned	Makefile.libretro	platform=ctr	64MB	124MB	-	Non-commercial	0	1	1	1
-genesis_plus_gx	Genesis Plus GX	md,sms,gg,sg,megacd	https://github.com/libretro/Genesis-Plus-GX	unpinned	Makefile.libretro	platform=ctr	64MB	124MB	-	Non-commercial	0	1	1	1
-picodrive	PicoDrive	md,sms,gg,sg,megacd,32x,pico	https://github.com/libretro/picodrive	unpinned	Makefile.libretro	platform=ctr	64MB	124MB	APP_USE_SVCHAX=1	MAME	1	1	1	1
-mednafen_pce_fast	Beetle PCE FAST	pce,pcecd	https://github.com/libretro/beetle-pce-fast-libretro	unpinned	Makefile	platform=ctr	64MB	124MB	-	GPL-2.0	0	1	1	1
-pcsx_rearmed	PCSX ReARMed	psx	https://github.com/libretro/pcsx_rearmed	unpinned	Makefile.libretro	platform=ctr	64MB	124MB	APP_USE_SVCHAX=1	GPL-2.0	0	1	1	1
-mednafen_ngp	Beetle NeoPop	ngp,ngpc	https://github.com/libretro/beetle-ngp-libretro	unpinned	Makefile	platform=ctr	64MB	124MB	-	GPL-2.0	1	1	1	1
-mednafen_wswan	Beetle WonderSwan	ws,wsc	https://github.com/libretro/beetle-wswan-libretro	unpinned	Makefile	platform=ctr	64MB	124MB	-	GPL-2.0	1	1	1	1
-stella2014	Stella 2014	a2600	https://github.com/libretro/stella2014-libretro	unpinned	Makefile	platform=ctr	64MB	124MB	-	GPL-2.0	1	1	1	1
-prosystem	ProSystem	a7800	https://github.com/libretro/prosystem-libretro	unpinned	Makefile	platform=ctr	64MB	124MB	-	GPL-2.0	1	1	1	1
-handy	Handy	lynx	https://github.com/libretro/libretro-handy	unpinned	Makefile	platform=ctr	64MB	124MB	-	Zlib	1	1	1	1
-fbneo	FinalBurn Neo	arcade	https://github.com/libretro/FBNeo	unpinned	src/burner/libretro/Makefile	platform=ctr	64MB	124MB	-	Non-commercial	0	1	1	1
+fceumm	FCEUmm	nes,fds	https://github.com/libretro/libretro-fceumm	61d40c753596cea0895701c3a8d27c50714b21b3	Makefile.libretro	platform=ctr	64MB	124MB	-	GPL-2.0	1	1	1	1
+quicknes	QuickNES	nes	https://github.com/libretro/QuickNES_Core	10abc7b4d0d56c5ab6799a6e386f9c938c393551	Makefile	platform=ctr	64MB	124MB	-	LGPL-2.1	1	1	1	1
+snes9x2010	Snes9x 2010	snes	https://github.com/libretro/snes9x2010	f62b525451679d686b8b02523152cdfcba19e76e	Makefile.libretro	platform=ctr	64MB	124MB	-	Non-commercial	0	1	1	1
+genesis_plus_gx	Genesis Plus GX	md,sms,gg,sg,megacd	https://github.com/libretro/Genesis-Plus-GX	5d0164bc3f6795c84bc1f0035554743d14604acc	Makefile.libretro	platform=ctr	64MB	124MB	-	Non-commercial	0	1	1	1
+picodrive	PicoDrive	md,sms,gg,sg,megacd,32x,pico	https://github.com/libretro/picodrive	dbdec263599e9aed2a845899ee7e2c32ee74ef0c	Makefile.libretro	platform=ctr	64MB	124MB	APP_USE_SVCHAX=1	MAME	1	1	1	1
+mednafen_pce_fast	Beetle PCE FAST	pce,pcecd	https://github.com/libretro/beetle-pce-fast-libretro	2e08e70fdb558ad865b738d48ffab5b03c4716e7	Makefile	platform=ctr	64MB	124MB	-	GPL-2.0	0	1	1	1
+pcsx_rearmed	PCSX ReARMed	psx	https://github.com/libretro/pcsx_rearmed	e18c57469424764a191275868fa292da5899cb42	Makefile.libretro	platform=ctr	64MB	124MB	APP_USE_SVCHAX=1	GPL-2.0	0	1	1	1
+mednafen_ngp	Beetle NeoPop	ngp,ngpc	https://github.com/libretro/beetle-ngp-libretro	a50d5ac288a81f2104ddf43195a4efdd15c72227	Makefile	platform=ctr	64MB	124MB	-	GPL-2.0	1	1	1	1
+mednafen_wswan	Beetle WonderSwan	ws,wsc	https://github.com/libretro/beetle-wswan-libretro	77d26500ac23f7d30ecfd4014a9ce2bdcbe67963	Makefile	platform=ctr	64MB	124MB	-	GPL-2.0	1	1	1	1
+stella2014	Stella 2014	a2600	https://github.com/libretro/stella2014-libretro	7d1361e407e63f29e52892655069e5fb4096e691	Makefile	platform=ctr	64MB	124MB	-	GPL-2.0	1	1	1	1
+prosystem	ProSystem	a7800	https://github.com/libretro/prosystem-libretro	8a88014287c7a01cd568067e5a557d0a2b2a051f	Makefile	platform=ctr	64MB	124MB	-	GPL-2.0	1	1	1	1
+handy	Handy	lynx	https://github.com/libretro/libretro-handy	bc55d462f0b2d6b073ea93dc552ebd73cec60fd1	Makefile	platform=ctr	64MB	124MB	-	Zlib	1	1	1	1
+fbneo	FinalBurn Neo	arcade	https://github.com/libretro/FBNeo	2eec94f03e083dfc961f01ad8be9dad0ce148f1e	src/burner/libretro/Makefile	platform=ctr	64MB	124MB	-	Non-commercial	0	1	1	1
