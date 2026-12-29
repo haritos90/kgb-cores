@@ -298,7 +298,9 @@ if [ -z "$CORE_LIB" ]; then
     exit 1
   fi
   read -r -a CORE_FLAGS_ARR <<< "$CORE_MAKE_FLAGS"
-  nice make -C "$CORE_BUILD_DIR" "-j$JOBS" -f "$CORE_MAKEFILE_NAME" "${CORE_FLAGS_ARR[@]}"
+  # Keep GCC 14 devkitARM compatible with legacy C cores (32-bit int* vs long* and libctru 2.x void* SVCs).
+  CFLAGS="${CFLAGS:+${CFLAGS} }-Wno-error=incompatible-pointer-types -Wno-error=int-conversion" \
+    nice make -C "$CORE_BUILD_DIR" "-j$JOBS" -f "$CORE_MAKEFILE_NAME" "${CORE_FLAGS_ARR[@]}"
 fi
 
 if [ -z "$CORE_LIB" ]; then
