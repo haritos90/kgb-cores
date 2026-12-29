@@ -46,11 +46,14 @@ jobs:
           REQUESTED_CORES: ${{ inputs.cores }}
           DO_PUBLISH: ${{ inputs.publish }}
           RELEASE_TAG: ${{ inputs.tag }}
+          GIT_REF: ${{ github.ref }}
         run: |
           python3 -I -B - <<'PY'
           import json
           import os
           import re
+          import stat
+          import subprocess
           from pathlib import Path
 
           sha40_re = re.compile(r"^[0-9a-f]{40}$")
@@ -113,17 +116,54 @@ jobs:
                   raise SystemExit(f"core {core!r} has invalid upstream_repo: {row['upstream_repo']!r}")
 
           if os.environ.get("DO_PUBLISH", "false").strip().lower() == "true":
+              git_ref = os.environ.get("GIT_REF", "")
+              if git_ref != "refs/heads/main":
+                  raise SystemExit(f"publish=true is allowed only on refs/heads/main (got {git_ref!r})")
               tag = os.environ.get("RELEASE_TAG", "")
               if not tag or not tag_re.match(tag) or ".." in tag or tag.endswith((".", ".lock")):
                   raise SystemExit(f"invalid or missing release tag for publish=true: {tag!r}")
-              if not Path("cores.pub").is_file():
-                  raise SystemExit("cores.pub is required in repository root when publish=true")
+              pub_path = Path("cores.pub")
+              if not pub_path.exists() or not stat.S_ISREG(pub_path.lstat().st_mode):
+                  raise SystemExit("cores.pub is required as a regular file in repository root when publish=true")
+              key_check = subprocess.run(
+                  ["openssl", "pkey", "-pubin", "-in", str(pub_path), "-noout"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if key_check.returncode != 0:
+                  raise SystemExit(f"cores.pub is not a valid PEM public key: {key_check.stderr.strip()}")
 
           matrix_json = json.dumps(selected, separators=(",", ":"))
           print(f"Planned {len(selected)} core(s): {matrix_json}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"matrix={matrix_json}\n")
           PY
+      - name: Verify release tag is unused
+        if: inputs.publish == true && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          auth_b64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          existing_tag=$(GIT_TERMINAL_PROMPT=0 \
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth_b64" \
+            git -c protocol.allow=never -c protocol.https.allow=always \
+            ls-remote --tags origin "refs/tags/$RELEASE_TAG")
+          if [ -n "$existing_tag" ]; then
+            echo "::error::Git tag '$RELEASE_TAG' already exists on origin; refusing to reuse an existing tag."
+            exit 1
+          fi
+          if release_err=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" 2>&1 >/dev/null); then
+            echo "::error::GitHub Release '$RELEASE_TAG' already exists; choose a new release tag."
+            exit 1
+          elif ! printf '%s\n' "$release_err" | grep -qiE 'release not found|404|not found'; then
+            echo "::error::Failed to verify release tag availability: $release_err"
+            exit 1
+          fi
 
   build:
     needs: plan
@@ -151,36 +191,40 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Install libctru 2.7.1
         run: |
+          set -euo pipefail
           ctru_dir=$(mktemp -d)
           trap 'rm -rf "$ctru_dir"' EXIT
-          git clone --depth 1 --branch v2.7.1 https://github.com/devkitPro/libctru.git "$ctru_dir"
-          test "$(git -C "$ctru_dir" rev-parse HEAD)" = "62b7c42c88b1ee837f513358409d2e5c8f9001a9"
+          ctru_rev="62b7c42c88b1ee837f513358409d2e5c8f9001a9"
+          git_safe=(-c protocol.allow=never -c protocol.https.allow=always -c core.symlinks=false)
+          git init -q "$ctru_dir"
+          git -C "$ctru_dir" config core.symlinks false
+          git -C "$ctru_dir" remote add origin https://github.com/devkitPro/libctru.git
+          GIT_TERMINAL_PROMPT=0 git -C "$ctru_dir" "${git_safe[@]}" fetch --depth 1 --no-tags origin "$ctru_rev" || \
+            GIT_TERMINAL_PROMPT=0 git -C "$ctru_dir" "${git_safe[@]}" fetch --no-tags origin "$ctru_rev"
+          git -C "$ctru_dir" -c core.symlinks=false checkout --detach --quiet FETCH_HEAD
+          test "$(git -C "$ctru_dir" rev-parse HEAD)" = "$ctru_rev"
           make -C "$ctru_dir/libctru" -j"$(nproc)"
+          test -n "${DEVKITPRO:-}"
+          test -d "$DEVKITPRO"
+          rm -rf "$DEVKITPRO/libctru"
           make -C "$ctru_dir/libctru" install
-      - name: Build pinned makerom and bannertool
+      - name: Build pinned makerom
         run: |
+          set -euo pipefail
           tool_dir=$(mktemp -d)
           trap 'rm -rf "$tool_dir"' EXIT
-          git clone --depth 1 --branch makerom-v0.19.0 https://github.com/3DSGuy/Project_CTR.git "$tool_dir/project_ctr"
-          test "$(git -C "$tool_dir/project_ctr" rev-parse HEAD)" = "e8f5f529c54ff9b22a2491a480ffa69206bf7b19"
+          ctr_rev="e8f5f529c54ff9b22a2491a480ffa69206bf7b19"
+          git_safe=(-c protocol.allow=never -c protocol.https.allow=always -c core.symlinks=false)
+          git init -q "$tool_dir/project_ctr"
+          git -C "$tool_dir/project_ctr" config core.symlinks false
+          git -C "$tool_dir/project_ctr" remote add origin https://github.com/3DSGuy/Project_CTR.git
+          GIT_TERMINAL_PROMPT=0 git -C "$tool_dir/project_ctr" "${git_safe[@]}" fetch --depth 1 --no-tags origin "$ctr_rev" || \
+            GIT_TERMINAL_PROMPT=0 git -C "$tool_dir/project_ctr" "${git_safe[@]}" fetch --no-tags origin "$ctr_rev"
+          git -C "$tool_dir/project_ctr" -c core.symlinks=false checkout --detach --quiet FETCH_HEAD
+          test "$(git -C "$tool_dir/project_ctr" rev-parse HEAD)" = "$ctr_rev"
           make -C "$tool_dir/project_ctr/makerom" PROJECT_PLATFORM_ARCH=x86_64 deps all
           install -m 0755 "$tool_dir/project_ctr/makerom/bin/makerom" /usr/local/bin/makerom
-          git clone --depth 1 --branch 1.2.3 https://github.com/carstene1ns/3ds-bannertool.git "$tool_dir/bannertool"
-          test "$(git -C "$tool_dir/bannertool" rev-parse HEAD)" = "da573b13418acd0ac1803b43b30e8a155e5f83e2"
-          (
-            cd "$tool_dir/bannertool"
-            g++ -std=c++17 -O2 -DVERSION=\"1.2.3\" \
-              -DSTBI_ONLY_PNG -DSTBI_NO_LINEAR -DSTBI_NO_STDIO \
-              -DSTB_VORBIS_NO_PUSHDATA_API -DSTB_VORBIS_NO_STDIO \
-              -DDR_WAV_NO_STDIO \
-              -Isource -Isource/pc \
-              source/pc/stb_image.cpp source/pc/stb_vorbis.cpp source/pc/dr_wav.cpp \
-              source/main.cpp source/log.cpp source/types.cpp source/utils.cpp \
-              source/3ds/cbmd.cpp source/3ds/cwav.cpp source/3ds/lz11.cpp \
-              -o /usr/local/bin/bannertool
-          )
           (makerom 2>&1 || true) | grep -q 'CTR MAKEROM v0.19.0'
-          (bannertool 2>&1 || true) | grep -q 'bannertool v1.2.3'
       - name: Fetch pinned RetroArch and core sources
         env:
           CORE: ${{ matrix.core }}
@@ -220,40 +264,67 @@ jobs:
           if not re.fullmatch(r"[0-9a-f]{40}", core_rev):
               raise SystemExit(f"core {core!r} is not pinned to 40-hex commit: {core_rev!r}")
 
+          git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+          git_safe = [
+              "-c",
+              "protocol.allow=never",
+              "-c",
+              "protocol.https.allow=always",
+              "-c",
+              "core.symlinks=false",
+          ]
+
           def clone_pinned(url: str, rev: str, dest: Path) -> None:
               dest.parent.mkdir(parents=True, exist_ok=True)
-              subprocess.run(["git", "init", "-q", str(dest)], check=True)
-              subprocess.run(["git", "-C", str(dest), "remote", "add", "origin", url], check=True)
+              subprocess.run(["git", "init", "-q", str(dest)], env=git_env, check=True)
+              subprocess.run(["git", "-C", str(dest), "config", "core.symlinks", "false"], env=git_env, check=True)
+              subprocess.run(["git", "-C", str(dest), "remote", "add", "origin", url], env=git_env, check=True)
               res = subprocess.run(
-                  ["git", "-C", str(dest), "fetch", "--depth", "1", "--no-tags", "origin", rev],
+                  ["git", "-C", str(dest), *git_safe, "fetch", "--depth", "1", "--no-tags", "origin", rev],
+                  env=git_env,
                   check=False,
               )
               if res.returncode != 0:
                   subprocess.run(
-                      ["git", "-C", str(dest), "fetch", "--no-tags", "origin", rev],
+                      ["git", "-C", str(dest), *git_safe, "fetch", "--no-tags", "origin", rev],
+                      env=git_env,
                       check=True,
                   )
               subprocess.run(
-                  ["git", "-C", str(dest), "checkout", "--detach", "--quiet", "FETCH_HEAD"],
+                  ["git", "-C", str(dest), *git_safe, "checkout", "--detach", "--quiet", "FETCH_HEAD"],
+                  env=git_env,
                   check=True,
               )
               actual = subprocess.check_output(
-                  ["git", "-C", str(dest), "rev-parse", "HEAD"], text=True
+                  ["git", "-C", str(dest), "rev-parse", "HEAD"], env=git_env, text=True
               ).strip()
               if actual != rev:
                   raise SystemExit(f"{dest}: HEAD {actual} != expected {rev}")
-              if (dest / ".gitmodules").is_file():
+              if (dest / ".gitmodules").is_file() and not (dest / ".gitmodules").is_symlink():
                   sub = subprocess.run(
-                      ["git", "-C", str(dest), "submodule", "update", "--init", "--recursive", "--depth", "1"],
+                      [
+                          "git",
+                          "-C",
+                          str(dest),
+                          *git_safe,
+                          "submodule",
+                          "update",
+                          "--init",
+                          "--recursive",
+                          "--depth",
+                          "1",
+                      ],
+                      env=git_env,
                       check=False,
                   )
                   if sub.returncode != 0:
                       subprocess.run(
-                          ["git", "-C", str(dest), "submodule", "update", "--init", "--recursive"],
+                          ["git", "-C", str(dest), *git_safe, "submodule", "update", "--init", "--recursive"],
+                          env=git_env,
                           check=True,
                       )
               dirty = subprocess.check_output(
-                  ["git", "-C", str(dest), "status", "--porcelain"], text=True
+                  ["git", "-C", str(dest), "status", "--porcelain"], env=git_env, text=True
               ).strip()
               if dirty:
                   raise SystemExit(f"{dest}: working tree not clean after checkout")
@@ -285,6 +356,7 @@ jobs:
         with:
           name: kct-${{ matrix.core }}
           if-no-files-found: error
+          retention-days: 7
           path: out/${{ matrix.core }}/${{ matrix.core }}.kct
 
   manifest:
@@ -307,17 +379,18 @@ jobs:
           python3 -I -B - <<'PY'
           import json
           import os
+          import stat
           import subprocess
           import sys
           from pathlib import Path
 
           expected = sorted(json.loads(os.environ["MATRIX_JSON"]))
           out_dir = Path("out")
-          if not out_dir.is_dir():
-              raise SystemExit("out/ directory missing after artifact download")
+          if not out_dir.exists() or not stat.S_ISDIR(out_dir.lstat().st_mode):
+              raise SystemExit("out/ directory missing or not a regular directory")
           entries = sorted(out_dir.iterdir(), key=lambda p: p.name)
-          if any(not p.is_file() for p in entries):
-              raise SystemExit(f"unexpected non-file entry under out/: {[p.name for p in entries]}")
+          if any(not stat.S_ISREG(p.lstat().st_mode) for p in entries):
+              raise SystemExit(f"unexpected non-regular or symlink entry under out/: {[p.name for p in entries]}")
           found = [p.name for p in entries]
           want = [f"{core}.kct" for core in expected]
           if found != want:
@@ -348,13 +421,20 @@ jobs:
         with:
           name: cores-bundle
           if-no-files-found: error
+          retention-days: 7
           path: |
             out/*.kct
             out/cores.index.tsv
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cores-index
+          if-no-files-found: error
+          retention-days: 7
+          path: out/cores.index.tsv
 
   sign:
     needs: manifest
-    if: inputs.publish == true
+    if: inputs.publish == true && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: release
@@ -363,50 +443,208 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-          sparse-checkout: cores.pub
+          sparse-checkout: /cores.pub
           sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: cores-bundle
+          name: cores-index
           path: out
-      - name: Sign and verify cores.index.tsv
+      - name: Validate, sign, and verify cores.index.tsv
         env:
           CORES_SIGNING_KEY: ${{ secrets.CORES_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          if [ ! -f cores.pub ]; then
+          if [ -L cores.pub ] || [ ! -f cores.pub ]; then
             echo "::error::cores.pub is missing from the repository root."
             exit 1
           fi
-          if [ ! -f out/cores.index.tsv ]; then
-            echo "::error::out/cores.index.tsv is missing from cores-bundle."
+          openssl pkey -pubin -in cores.pub -noout
+          if [ -L out/cores.index.tsv ] || [ ! -f out/cores.index.tsv ]; then
+            echo "::error::out/cores.index.tsv is missing or not a regular file."
             exit 1
           fi
           if [ -z "$CORES_SIGNING_KEY" ]; then
             echo "::error::The CORES_SIGNING_KEY secret is missing, and consoles refuse unsigned manifests."
             exit 1
           fi
+          python3 -I -B - <<'PY_SIGN_VALIDATE'
+          import re
+          import stat
+          from pathlib import Path
+
+          out_dir = Path("out")
+          if not stat.S_ISDIR(out_dir.lstat().st_mode):
+              raise SystemExit("out is not a regular directory")
+          entries = sorted(out_dir.iterdir(), key=lambda p: p.name)
+          if [p.name for p in entries] != ["cores.index.tsv"]:
+              raise SystemExit(f"unexpected files under out/: {[p.name for p in entries]!r}")
+
+          idx = out_dir / "cores.index.tsv"
+          st = idx.lstat()
+          if not stat.S_ISREG(st.st_mode):
+              raise SystemExit("out/cores.index.tsv is not a regular file")
+          if st.st_size < 1 or st.st_size > 65_536:
+              raise SystemExit(f"out/cores.index.tsv size {st.st_size} out of bounds 1..=65536")
+          raw = idx.read_bytes()
+          if len(raw) < 1 or len(raw) > 65_536:
+              raise SystemExit(f"out/cores.index.tsv read length {len(raw)} out of bounds")
+          try:
+              text = raw.decode("utf-8")
+          except UnicodeDecodeError as err:
+              raise SystemExit(f"out/cores.index.tsv invalid UTF-8: {err}") from None
+          if "\r" in text or "\x00" in text or not text.endswith("\n"):
+              raise SystemExit("out/cores.index.tsv must be LF-only without NUL bytes")
+
+          lines = text.split("\n")[:-1]
+          header = "kind\tkey\tsha256\traw_bytes\tpacked_bytes\tcore_ver\tflags\textra"
+          if not lines or lines[0] != header:
+              raise SystemExit(f"out/cores.index.tsv header mismatch: {lines[:1]!r}")
+
+          hex64_re = re.compile(r"^[0-9a-f]{64}$")
+          sha40_re = re.compile(r"^[0-9a-f]{40}$")
+          pos_re = re.compile(r"^[1-9][0-9]*$")
+          core_re = re.compile(r"^[a-z0-9_]+$")
+          flags_re = re.compile(r"^0x[0-9a-f]{4}$")
+          systems_re = re.compile(r"^[a-z0-9]+(?:,[a-z0-9]+)*$")
+          allowed_licenses = {"GPL-2.0", "GPL-3.0", "LGPL-2.1", "MIT", "Zlib", "Non-commercial", "MAME"}
+          req_extra = (
+              "path",
+              "code_blz_bytes",
+              "code_sha256",
+              "exheader_sha256",
+              "ra_rev",
+              "core_rev",
+              "license",
+              "o3ds_ok",
+              "systems",
+          )
+          min_overhead = 96 + 1 + 2048
+          max_overhead = 96 + 4096 + 2048
+          max_code_blz = 32 * 1024 * 1024
+          max_code_raw = 64 * 1024 * 1024
+          u64_max = 0xFFFF_FFFF_FFFF_FFFF
+
+          meta: dict[str, str] = {}
+          seen_core = False
+          prev_core = ""
+          core_count = 0
+
+          for lineno, line in enumerate(lines[1:], start=2):
+              cols = line.split("\t")
+              if len(cols) != 8:
+                  raise SystemExit(f"cores.index.tsv:{lineno}: expected 8 columns, got {len(cols)}")
+              kind, key, sha_s, raw_s, packed_s, ver_s, flags_s, extra = cols
+              if kind == "meta":
+                  if seen_core:
+                      raise SystemExit(f"cores.index.tsv:{lineno}: meta row after core row")
+                  if key in meta:
+                      raise SystemExit(f"cores.index.tsv:{lineno}: duplicate meta key {key!r}")
+                  if (raw_s, packed_s, ver_s, flags_s) != ("0", "0", "0", "0"):
+                      raise SystemExit(f"cores.index.tsv:{lineno}: meta numeric columns must be 0")
+                  if key == "schema_version":
+                      if sha_s != "1" or extra != "":
+                          raise SystemExit(f"cores.index.tsv:{lineno}: invalid schema_version")
+                  elif key == "signed_at":
+                      if not pos_re.match(sha_s) or int(sha_s) > u64_max or extra != "":
+                          raise SystemExit(f"cores.index.tsv:{lineno}: invalid signed_at {sha_s!r}")
+                  elif key == "ra_rev":
+                      if not sha40_re.match(sha_s):
+                          raise SystemExit(f"cores.index.tsv:{lineno}: invalid ra_rev {sha_s!r}")
+                      if extra and (not extra.startswith("patches=") or not hex64_re.match(extra[8:])):
+                          raise SystemExit(f"cores.index.tsv:{lineno}: invalid ra_rev patches extra")
+                  else:
+                      raise SystemExit(f"cores.index.tsv:{lineno}: unknown meta key {key!r}")
+                  meta[key] = sha_s
+                  continue
+              if kind != "core":
+                  raise SystemExit(f"cores.index.tsv:{lineno}: unknown row kind {kind!r}")
+
+              seen_core = True
+              if not core_re.match(key):
+                  raise SystemExit(f"cores.index.tsv:{lineno}: invalid core key {key!r}")
+              if prev_core and key <= prev_core:
+                  raise SystemExit(f"cores.index.tsv:{lineno}: core keys not strictly ascending at {key!r}")
+              prev_core = key
+
+              if not hex64_re.match(sha_s):
+                  raise SystemExit(f"cores.index.tsv:{lineno}: invalid sha256 {sha_s!r}")
+              if not pos_re.match(raw_s) or int(raw_s) > max_code_raw:
+                  raise SystemExit(f"cores.index.tsv:{lineno}: invalid raw_bytes {raw_s!r}")
+              if not pos_re.match(packed_s):
+                  raise SystemExit(f"cores.index.tsv:{lineno}: invalid packed_bytes {packed_s!r}")
+              packed_bytes = int(packed_s)
+              if not pos_re.match(ver_s) or not (1 <= int(ver_s) <= 65_535):
+                  raise SystemExit(f"cores.index.tsv:{lineno}: invalid core_ver {ver_s!r}")
+              if not flags_re.match(flags_s):
+                  raise SystemExit(f"cores.index.tsv:{lineno}: invalid flags {flags_s!r}")
+              flags = int(flags_s, 16)
+              if (flags & ~0x001F) or not (flags & 0x0001) or not (flags & 0x0010):
+                  raise SystemExit(f"cores.index.tsv:{lineno}: invalid flag bitmask {flags_s!r}")
+
+              extra_map: dict[str, str] = {}
+              for item in extra.split(";"):
+                  if "=" not in item:
+                      raise SystemExit(f"cores.index.tsv:{lineno}: malformed extra {item!r}")
+                  ek, ev = item.split("=", 1)
+                  if not ek or not ev or ek in extra_map:
+                      raise SystemExit(f"cores.index.tsv:{lineno}: invalid extra item {item!r}")
+                  extra_map[ek] = ev
+              if tuple(extra_map.keys()) != req_extra:
+                  raise SystemExit(f"cores.index.tsv:{lineno}: extra keys mismatch")
+              if extra_map["path"] != f"{key}.kct":
+                  raise SystemExit(f"cores.index.tsv:{lineno}: path disagrees with core {key!r}")
+              if not pos_re.match(extra_map["code_blz_bytes"]):
+                  raise SystemExit(f"cores.index.tsv:{lineno}: invalid code_blz_bytes")
+              blz_bytes = int(extra_map["code_blz_bytes"])
+              if blz_bytes > max_code_blz:
+                  raise SystemExit(f"cores.index.tsv:{lineno}: code_blz_bytes exceeds limit")
+              if not (min_overhead + blz_bytes <= packed_bytes <= max_overhead + blz_bytes):
+                  raise SystemExit(f"cores.index.tsv:{lineno}: packed_bytes out of KCT bounds")
+              if not hex64_re.match(extra_map["code_sha256"]) or not hex64_re.match(extra_map["exheader_sha256"]):
+                  raise SystemExit(f"cores.index.tsv:{lineno}: invalid extra sha256")
+              if not sha40_re.match(extra_map["ra_rev"]) or extra_map["ra_rev"] != meta.get("ra_rev"):
+                  raise SystemExit(f"cores.index.tsv:{lineno}: invalid or mismatched extra ra_rev")
+              if not sha40_re.match(extra_map["core_rev"]):
+                  raise SystemExit(f"cores.index.tsv:{lineno}: core_rev must be pinned 40-hex SHA")
+              if extra_map["license"] not in allowed_licenses:
+                  raise SystemExit(f"cores.index.tsv:{lineno}: invalid license {extra_map['license']!r}")
+              if extra_map["o3ds_ok"] not in ("0", "1"):
+                  raise SystemExit(f"cores.index.tsv:{lineno}: invalid o3ds_ok")
+              if bool(flags & 0x0002) != (extra_map["o3ds_ok"] == "0"):
+                  raise SystemExit(f"cores.index.tsv:{lineno}: NEW_3DS_ONLY disagrees with o3ds_ok")
+              if not systems_re.match(extra_map["systems"]):
+                  raise SystemExit(f"cores.index.tsv:{lineno}: invalid systems {extra_map['systems']!r}")
+              sys_parts = extra_map["systems"].split(",")
+              if len(sys_parts) != len(set(sys_parts)):
+                  raise SystemExit(f"cores.index.tsv:{lineno}: duplicate systems in {extra_map['systems']!r}")
+              core_count += 1
+
+          if set(meta.keys()) != {"schema_version", "signed_at", "ra_rev"}:
+              raise SystemExit(f"cores.index.tsv missing required meta rows: {sorted(meta.keys())!r}")
+          if core_count == 0:
+              raise SystemExit("cores.index.tsv contains zero core rows")
+          PY_SIGN_VALIDATE
           rm -f out/cores.index.tsv.sig
           key="$RUNNER_TEMP/cores-signing.pem"
           sig_part="$RUNNER_TEMP/cores.index.tsv.sig.part"
           trap 'rm -f "$key" "$sig_part"' EXIT
           (umask 077 && printf '%s\n' "$CORES_SIGNING_KEY" > "$key")
           openssl pkeyutl -sign -inkey "$key" -rawin -in out/cores.index.tsv -out "$sig_part"
+          rm -f "$key"
+          test "$(wc -c < "$sig_part")" -eq 64
+          openssl pkeyutl -verify -pubin -inkey cores.pub -rawin -in out/cores.index.tsv -sigfile "$sig_part"
           mv "$sig_part" out/cores.index.tsv.sig
-          if ! openssl pkeyutl -verify -pubin -inkey cores.pub -rawin -in out/cores.index.tsv -sigfile out/cores.index.tsv.sig; then
-            rm -f out/cores.index.tsv.sig
-            exit 1
-          fi
           test "$(wc -c < out/cores.index.tsv.sig)" -eq 64
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: cores-signature
           if-no-files-found: error
+          retention-days: 7
           path: out/cores.index.tsv.sig
 
   publish:
     needs: [manifest, sign]
-    if: inputs.publish == true
+    if: inputs.publish == true && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -416,7 +654,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-          sparse-checkout: cores.pub
+          sparse-checkout: /cores.pub
           sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -426,7 +664,7 @@ jobs:
         with:
           name: cores-signature
           path: out
-      - name: Validate tag, signature, and publish GitHub Release
+      - name: Validate tag, signature, artifacts, and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
@@ -440,35 +678,110 @@ jobs:
             echo "::error::Invalid release tag: $RELEASE_TAG"
             exit 1
           fi
-          if [ ! -f cores.pub ] || [ ! -f out/cores.index.tsv ] || [ ! -f out/cores.index.tsv.sig ]; then
-            echo "::error::Missing cores.pub, out/cores.index.tsv, or out/cores.index.tsv.sig."
+          auth_b64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          existing_tag=$(GIT_TERMINAL_PROMPT=0 \
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth_b64" \
+            git -c protocol.allow=never -c protocol.https.allow=always \
+            ls-remote --tags origin "refs/tags/$RELEASE_TAG")
+          if [ -n "$existing_tag" ]; then
+            echo "::error::Git tag '$RELEASE_TAG' already exists on origin; refusing to reuse an existing tag."
             exit 1
           fi
-          openssl pkeyutl -verify -pubin -inkey cores.pub -rawin -in out/cores.index.tsv -sigfile out/cores.index.tsv.sig
+          if release_err=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" 2>&1 >/dev/null); then
+            echo "::error::GitHub Release '$RELEASE_TAG' already exists; choose a new release tag."
+            exit 1
+          elif ! printf '%s\n' "$release_err" | grep -qiE 'release not found|404|not found'; then
+            echo "::error::Failed to verify release tag availability: $release_err"
+            exit 1
+          fi
+          if [ -L cores.pub ] || [ ! -f cores.pub ] || [ -L out/cores.index.tsv ] || [ ! -f out/cores.index.tsv ] || [ -L out/cores.index.tsv.sig ] || [ ! -f out/cores.index.tsv.sig ]; then
+            echo "::error::Missing or non-regular cores.pub, out/cores.index.tsv, or out/cores.index.tsv.sig."
+            exit 1
+          fi
           test "$(wc -c < out/cores.index.tsv.sig)" -eq 64
-          shopt -s nullglob
-          kct_files=(out/*.kct)
-          if [ "${#kct_files[@]}" -eq 0 ]; then
-            echo "::error::No .kct files found in out/."
-            exit 1
-          fi
-          for f in "${kct_files[@]}"; do
-            base=$(basename "$f")
-            if ! [[ "$base" =~ ^[a-z0-9_]+\.kct$ ]]; then
-              echo "::error::Unsafe .kct filename: $base"
-              exit 1
-            fi
-          done
+          openssl pkeyutl -verify -pubin -inkey cores.pub -rawin -in out/cores.index.tsv -sigfile out/cores.index.tsv.sig
           notes="$RUNNER_TEMP/release-notes.md"
           trap 'rm -f "$notes"' EXIT
-          python3 -I -B - "$RELEASE_TAG" "$GITHUB_SHA" "$notes" <<'PY'
+          python3 -I -B - "$RELEASE_TAG" "$GITHUB_SHA" "$notes" <<'PY_PUBLISH_VERIFY'
+          import hashlib
+          import re
+          import stat
           import sys
           from pathlib import Path
 
           tag, sha, notes_path = sys.argv[1], sys.argv[2], Path(sys.argv[3])
-          rows = [ln.split("\t") for ln in Path("out/cores.index.tsv").read_text(encoding="utf-8").splitlines()[1:]]
-          meta = {r[1]: r[2] for r in rows if r[0] == "meta"}
-          cores = [r for r in rows if r[0] == "core"]
+          out_dir = Path("out")
+          if not stat.S_ISDIR(out_dir.lstat().st_mode):
+              raise SystemExit("out is not a regular directory")
+
+          idx_path = out_dir / "cores.index.tsv"
+          sig_path = out_dir / "cores.index.tsv.sig"
+          if not stat.S_ISREG(idx_path.lstat().st_mode) or not stat.S_ISREG(sig_path.lstat().st_mode):
+              raise SystemExit("cores.index.tsv or cores.index.tsv.sig is not a regular file")
+          if not (1 <= idx_path.lstat().st_size <= 65_536) or sig_path.lstat().st_size != 64:
+              raise SystemExit("invalid cores.index.tsv or signature byte size")
+
+          idx_text = idx_path.read_text(encoding="utf-8")
+          if "\r" in idx_text or "\x00" in idx_text or not idx_text.endswith("\n"):
+              raise SystemExit("cores.index.tsv must be LF-only without NUL bytes")
+          raw_lines = idx_text.split("\n")[:-1]
+          if not raw_lines or raw_lines[0] != "kind\tkey\tsha256\traw_bytes\tpacked_bytes\tcore_ver\tflags\textra":
+              raise SystemExit("invalid cores.index.tsv header")
+
+          hex64_re = re.compile(r"^[0-9a-f]{64}$")
+          core_re = re.compile(r"^[a-z0-9_]+$")
+          pos_re = re.compile(r"^[1-9][0-9]*$")
+
+          meta: dict[str, str] = {}
+          cores: list[list[str]] = []
+          seen_cores: set[str] = set()
+          for lineno, ln in enumerate(raw_lines[1:], start=2):
+              cols = ln.split("\t")
+              if len(cols) != 8:
+                  raise SystemExit(f"cores.index.tsv:{lineno}: expected 8 columns")
+              if cols[0] == "meta":
+                  meta[cols[1]] = cols[2]
+              elif cols[0] == "core":
+                  core, want_sha, want_size_s = cols[1], cols[2], cols[4]
+                  if not core_re.match(core) or core in seen_cores:
+                      raise SystemExit(f"cores.index.tsv:{lineno}: invalid or duplicate core {core!r}")
+                  if not hex64_re.match(want_sha) or not pos_re.match(want_size_s):
+                      raise SystemExit(f"cores.index.tsv:{lineno}: invalid hash or packed_bytes")
+                  seen_cores.add(core)
+                  cores.append(cols)
+              else:
+                  raise SystemExit(f"cores.index.tsv:{lineno}: unexpected row kind {cols[0]!r}")
+
+          if not cores:
+              raise SystemExit("cores.index.tsv lists zero cores")
+
+          actual_names: set[str] = set()
+          for entry in sorted(out_dir.iterdir(), key=lambda p: p.name):
+              if not stat.S_ISREG(entry.lstat().st_mode):
+                  raise SystemExit(f"non-regular or symlink entry in out/: {entry.name!r}")
+              actual_names.add(entry.name)
+
+          expected_names = {"cores.index.tsv", "cores.index.tsv.sig"} | {f"{r[1]}.kct" for r in cores}
+          if actual_names != expected_names:
+              extra = sorted(actual_names - expected_names)
+              missing = sorted(expected_names - actual_names)
+              raise SystemExit(f"out/ files mismatch manifest: extra={extra!r} missing={missing!r}")
+
+          for r in cores:
+              core, want_sha, want_size = r[1], r[2], int(r[4])
+              kct_path = out_dir / f"{core}.kct"
+              st = kct_path.lstat()
+              if not stat.S_ISREG(st.st_mode):
+                  raise SystemExit(f"{kct_path} is not a regular file")
+              if st.st_size != want_size:
+                  raise SystemExit(f"{kct_path}: size {st.st_size} != manifest {want_size}")
+              blob = kct_path.read_bytes()
+              got_sha = hashlib.sha256(blob).hexdigest()
+              if len(blob) != want_size or got_sha != want_sha:
+                  raise SystemExit(f"{kct_path}: sha256 {got_sha} != manifest {want_sha}")
+
           lines = [
               f"Signed KGB core templates for `{tag}` built from `{sha[:12]}` (RetroArch `{meta.get('ra_rev', '')[:12]}`).",
               "",
@@ -478,7 +791,14 @@ jobs:
           for r in cores:
               lines.append(f"| `{r[1]}` | `{r[5]}` | `{r[4]}` | `{r[2]}` |")
           notes_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-          PY
+          print(f"Verified {len(cores)} .kct file(s) 1-to-1 against signed cores.index.tsv")
+          PY_PUBLISH_VERIFY
+          shopt -s nullglob
+          kct_files=(out/*.kct)
+          if [ "${#kct_files[@]}" -eq 0 ]; then
+            echo "::error::No verified .kct files found in out/."
+            exit 1
+          fi
           gh release create "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \

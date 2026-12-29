@@ -79,13 +79,13 @@ bash tests/run.sh
 
 ## GitHub Actions core builds and signing
 
-Trigger [`.github/workflows/release-cores.yml`](.github/workflows/release-cores.yml) manually (`workflow_dispatch`) to build and verify core templates reproducibly inside the digest-pinned `devkitpro/devkitarm` container with pinned `libctru v2.7.1`, `makerom-v0.19.0`, and `3ds-bannertool 1.2.3`:
+Trigger [`.github/workflows/release-cores.yml`](.github/workflows/release-cores.yml) manually (`workflow_dispatch`) to build and verify core templates reproducibly inside the digest-pinned `devkitpro/devkitarm` container with pinned `libctru v2.7.1` and `makerom-v0.19.0`:
 
 - `cores`: comma-separated core keys from [`cores.tsv`](cores.tsv) (for example `gambatte` or `gambatte,fceumm,quicknes`), or `all` to build all 14 pinned cores.
-- `publish`: defaults to `false` for dry-run builds that test, compile, verify `.kct` containers, and upload `kct-<core>` plus `cores-bundle` (`*.kct` and `cores.index.tsv`) without requiring signing keys or creating a release.
-- `tag`: required when `publish` is `true` (for example `cores-2026.12.29` or `v1`).
+- `publish`: defaults to `false` for dry-run builds that test, compile, verify `.kct` containers, and upload `kct-<core>`, `cores-bundle` (`*.kct` and `cores.index.tsv`), and `cores-index` (`cores.index.tsv`) without requiring signing keys or creating a release.
+- `tag`: required when `publish` is `true` on `refs/heads/main` (for example `cores-2026.12.29` or `v1`); both `plan` and `publish` fail fast if the git tag or GitHub Release already exists.
 
-When `publish` is `true`, the repository root must hold the Ed25519 public key at `cores.pub` and the protected `release` environment must define the matching private PEM in `CORES_SIGNING_KEY`. Signing runs in an isolated `sign` job that sparse-checkouts only `cores.pub` (no build scripts), writes `CORES_SIGNING_KEY` to a `0600` temp file under `$RUNNER_TEMP`, signs `out/cores.index.tsv` with `openssl pkeyutl -sign -rawin`, and verifies `out/cores.index.tsv.sig` against `cores.pub` before a separate `publish` job creates the GitHub Release attaching `out/*.kct`, `out/cores.index.tsv`, and `out/cores.index.tsv.sig`.
+When `publish` is `true` on `refs/heads/main`, the repository root must hold the Ed25519 public key at `cores.pub` and the protected `release` environment must define the matching private PEM in `CORES_SIGNING_KEY`. Signing runs in an isolated `sign` job that sparse-checkouts only `/cores.pub` (no build scripts), downloads only `cores-index`, strictly validates `out/cores.index.tsv` before writing `CORES_SIGNING_KEY` to a `0600` temp file under `$RUNNER_TEMP`, signs atomically with `openssl pkeyutl -sign -rawin`, and verifies the 64-byte `out/cores.index.tsv.sig` against `cores.pub` before a separate `publish` job verifies every `out/*.kct` file 1-to-1 (size and SHA-256) against the signed manifest and creates the GitHub Release attaching `out/*.kct`, `out/cores.index.tsv`, and `out/cores.index.tsv.sig`.
 
 ## License
 
