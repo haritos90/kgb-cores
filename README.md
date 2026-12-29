@@ -13,6 +13,7 @@ Reproducible build scripts, RetroArch 3DS patch series, hardened RSF template, d
 | [`scripts/build_core.sh`](scripts/build_core.sh) | Reproducible core builder with `--dry-run` validation and environment overrides (`-O3` preserved, dead features pruned at compile time) |
 | [`scripts/pack_kct.py`](scripts/pack_kct.py) | Deterministic `.kct` packer, verifier, inspector, and unpacker accepting `makerom`-built `.cia`/`.cxi` or `.elf` + `.rsf` inputs |
 | [`scripts/build_manifest.py`](scripts/build_manifest.py) | Deterministic `cores.index.tsv` manifest builder verifying every `.kct` container before Ed25519 signing at publish time |
+| [`.github/workflows/release-cores.yml`](.github/workflows/release-cores.yml) | Hardened manual GitHub Actions workflow that builds pinned cores inside `devkitpro/devkitarm`, packs and verifies `.kct` templates, builds `cores.index.tsv`, signs it in an isolated `release` environment, and publishes a GitHub Release |
 | [`THIRD-PARTY-LICENSES.md`](THIRD-PARTY-LICENSES.md) | Upstream license attribution and strict non-commercial / MAME core distribution notices |
 | [`tests/`](tests/) | Automated lint, shell syntax, RSF safety, matrix schema, `.kct` round-trip/corruption/determinism, manifest, and public hygiene test suite |
 
@@ -75,6 +76,16 @@ Run the offline automated test suite and linter:
 ```sh
 bash tests/run.sh
 ```
+
+## GitHub Actions core builds and signing
+
+Trigger [`.github/workflows/release-cores.yml`](.github/workflows/release-cores.yml) manually (`workflow_dispatch`) to build and verify core templates reproducibly inside the digest-pinned `devkitpro/devkitarm` container with pinned `libctru v2.7.1`, `makerom-v0.19.0`, and `3ds-bannertool 1.2.3`:
+
+- `cores`: comma-separated core keys from [`cores.tsv`](cores.tsv) (for example `gambatte` or `gambatte,fceumm,quicknes`), or `all` to build all 14 pinned cores.
+- `publish`: defaults to `false` for dry-run builds that test, compile, verify `.kct` containers, and upload `kct-<core>` plus `cores-bundle` (`*.kct` and `cores.index.tsv`) without requiring signing keys or creating a release.
+- `tag`: required when `publish` is `true` (for example `cores-2026.12.29` or `v1`).
+
+When `publish` is `true`, the repository root must hold the Ed25519 public key at `cores.pub` and the protected `release` environment must define the matching private PEM in `CORES_SIGNING_KEY`. Signing runs in an isolated `sign` job that sparse-checkouts only `cores.pub` (no build scripts), writes `CORES_SIGNING_KEY` to a `0600` temp file under `$RUNNER_TEMP`, signs `out/cores.index.tsv` with `openssl pkeyutl -sign -rawin`, and verifies `out/cores.index.tsv.sig` against `cores.pub` before a separate `publish` job creates the GitHub Release attaching `out/*.kct`, `out/cores.index.tsv`, and `out/cores.index.tsv.sig`.
 
 ## License
 

@@ -1,0 +1,487 @@
+name: Release Cores
+
+on:
+  workflow_dispatch:
+    inputs:
+      cores:
+        description: Comma-separated core keys from cores.tsv, or "all" for all pinned cores
+        required: true
+        type: string
+        default: gambatte
+      publish:
+        description: Sign cores.index.tsv and publish a GitHub Release
+        required: false
+        type: boolean
+        default: false
+      tag:
+        description: Release tag name (required when publish is true, e.g. cores-2026.12.29)
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-cores-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
+  plan:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Resolve and validate core build matrix
+        id: plan
+        env:
+          REQUESTED_CORES: ${{ inputs.cores }}
+          DO_PUBLISH: ${{ inputs.publish }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          python3 -I -B - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          sha40_re = re.compile(r"^[0-9a-f]{40}$")
+          core_key_re = re.compile(r"^[a-z0-9_]+$")
+          repo_url_re = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+          tag_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+          base_commit = Path("patches/retroarch/BASE_COMMIT").read_text(encoding="utf-8").strip()
+          if not sha40_re.match(base_commit):
+              raise SystemExit(f"invalid patches/retroarch/BASE_COMMIT: {base_commit!r}")
+
+          lines = Path("cores.tsv").read_text(encoding="utf-8").splitlines()
+          if len(lines) < 2:
+              raise SystemExit("cores.tsv has no core rows")
+          header = lines[0].split("\t")
+          ordered_cores: list[str] = []
+          by_core: dict[str, dict[str, str]] = {}
+          for lineno, line in enumerate(lines[1:], start=2):
+              cols = line.split("\t")
+              if len(cols) != len(header):
+                  raise SystemExit(f"cores.tsv:{lineno}: column count mismatch")
+              row = dict(zip(header, cols))
+              core = row["core"]
+              if not core_key_re.match(core):
+                  raise SystemExit(f"cores.tsv:{lineno}: invalid core key {core!r}")
+              if core in by_core:
+                  raise SystemExit(f"cores.tsv:{lineno}: duplicate core {core!r}")
+              ordered_cores.append(core)
+              by_core[core] = row
+
+          raw_req = os.environ.get("REQUESTED_CORES", "").strip()
+          if not raw_req:
+              raise SystemExit("cores input must not be empty")
+
+          if raw_req == "all":
+              selected = list(ordered_cores)
+          else:
+              selected = []
+              seen: set[str] = set()
+              for part in raw_req.split(","):
+                  core = part.strip()
+                  if not core:
+                      raise SystemExit(f"empty core entry in cores input: {raw_req!r}")
+                  if not core_key_re.match(core):
+                      raise SystemExit(f"invalid core key in cores input: {core!r}")
+                  if core not in by_core:
+                      raise SystemExit(f"unknown core {core!r} (not in cores.tsv)")
+                  if core in seen:
+                      raise SystemExit(f"duplicate core in cores input: {core!r}")
+                  seen.add(core)
+                  selected.append(core)
+
+          for core in selected:
+              row = by_core[core]
+              if row["n3ds_ok"] != "1":
+                  raise SystemExit(f"core {core!r} is disabled (n3ds_ok={row['n3ds_ok']!r})")
+              if not sha40_re.match(row["core_rev"]):
+                  raise SystemExit(f"core {core!r} is not pinned to a 40-hex commit: {row['core_rev']!r}")
+              if not repo_url_re.match(row["upstream_repo"]):
+                  raise SystemExit(f"core {core!r} has invalid upstream_repo: {row['upstream_repo']!r}")
+
+          if os.environ.get("DO_PUBLISH", "false").strip().lower() == "true":
+              tag = os.environ.get("RELEASE_TAG", "")
+              if not tag or not tag_re.match(tag) or ".." in tag or tag.endswith((".", ".lock")):
+                  raise SystemExit(f"invalid or missing release tag for publish=true: {tag!r}")
+              if not Path("cores.pub").is_file():
+                  raise SystemExit("cores.pub is required in repository root when publish=true")
+
+          matrix_json = json.dumps(selected, separators=(",", ":"))
+          print(f"Planned {len(selected)} core(s): {matrix_json}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={matrix_json}\n")
+          PY
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        core: ${{ fromJson(needs.plan.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    container: devkitpro/devkitarm@sha256:116afba8df8453961de2936ffab20dd441edf4d682856c1ec8b0e53d7ed0bbf5 # 20260610
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install system dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git python3 ca-certificates build-essential g++ make curl patch
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Configure git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install libctru 2.7.1
+        run: |
+          ctru_dir=$(mktemp -d)
+          trap 'rm -rf "$ctru_dir"' EXIT
+          git clone --depth 1 --branch v2.7.1 https://github.com/devkitPro/libctru.git "$ctru_dir"
+          test "$(git -C "$ctru_dir" rev-parse HEAD)" = "62b7c42c88b1ee837f513358409d2e5c8f9001a9"
+          make -C "$ctru_dir/libctru" -j"$(nproc)"
+          make -C "$ctru_dir/libctru" install
+      - name: Build pinned makerom and bannertool
+        run: |
+          tool_dir=$(mktemp -d)
+          trap 'rm -rf "$tool_dir"' EXIT
+          git clone --depth 1 --branch makerom-v0.19.0 https://github.com/3DSGuy/Project_CTR.git "$tool_dir/project_ctr"
+          test "$(git -C "$tool_dir/project_ctr" rev-parse HEAD)" = "e8f5f529c54ff9b22a2491a480ffa69206bf7b19"
+          make -C "$tool_dir/project_ctr/makerom" PROJECT_PLATFORM_ARCH=x86_64 deps all
+          install -m 0755 "$tool_dir/project_ctr/makerom/bin/makerom" /usr/local/bin/makerom
+          git clone --depth 1 --branch 1.2.3 https://github.com/carstene1ns/3ds-bannertool.git "$tool_dir/bannertool"
+          test "$(git -C "$tool_dir/bannertool" rev-parse HEAD)" = "da573b13418acd0ac1803b43b30e8a155e5f83e2"
+          (
+            cd "$tool_dir/bannertool"
+            g++ -std=c++17 -O2 -DVERSION=\"1.2.3\" \
+              -DSTBI_ONLY_PNG -DSTBI_NO_LINEAR -DSTBI_NO_STDIO \
+              -DSTB_VORBIS_NO_PUSHDATA_API -DSTB_VORBIS_NO_STDIO \
+              -DDR_WAV_NO_STDIO \
+              -Isource -Isource/pc \
+              source/pc/stb_image.cpp source/pc/stb_vorbis.cpp source/pc/dr_wav.cpp \
+              source/main.cpp source/log.cpp source/types.cpp source/utils.cpp \
+              source/3ds/cbmd.cpp source/3ds/cwav.cpp source/3ds/lz11.cpp \
+              -o /usr/local/bin/bannertool
+          )
+          (makerom 2>&1 || true) | grep -q 'CTR MAKEROM v0.19.0'
+          (bannertool 2>&1 || true) | grep -q 'bannertool v1.2.3'
+      - name: Fetch pinned RetroArch and core sources
+        env:
+          CORE: ${{ matrix.core }}
+        run: |
+          python3 -I -B - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          core = os.environ["CORE"]
+          if not re.fullmatch(r"[a-z0-9_]+", core):
+              raise SystemExit(f"invalid core key: {core!r}")
+
+          ra_rev = Path("patches/retroarch/BASE_COMMIT").read_text(encoding="utf-8").strip()
+          if not re.fullmatch(r"[0-9a-f]{40}", ra_rev):
+              raise SystemExit(f"invalid BASE_COMMIT: {ra_rev!r}")
+
+          lines = Path("cores.tsv").read_text(encoding="utf-8").splitlines()
+          header = lines[0].split("\t")
+          row = None
+          for line in lines[1:]:
+              cols = line.split("\t")
+              if len(cols) != len(header):
+                  raise SystemExit("malformed cores.tsv row")
+              entry = dict(zip(header, cols))
+              if entry["core"] == core:
+                  row = entry
+                  break
+          if row is None:
+              raise SystemExit(f"core {core!r} not found in cores.tsv")
+
+          core_repo = row["upstream_repo"]
+          core_rev = row["core_rev"]
+          if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", core_repo):
+              raise SystemExit(f"unsafe upstream_repo: {core_repo!r}")
+          if not re.fullmatch(r"[0-9a-f]{40}", core_rev):
+              raise SystemExit(f"core {core!r} is not pinned to 40-hex commit: {core_rev!r}")
+
+          def clone_pinned(url: str, rev: str, dest: Path) -> None:
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              subprocess.run(["git", "init", "-q", str(dest)], check=True)
+              subprocess.run(["git", "-C", str(dest), "remote", "add", "origin", url], check=True)
+              res = subprocess.run(
+                  ["git", "-C", str(dest), "fetch", "--depth", "1", "--no-tags", "origin", rev],
+                  check=False,
+              )
+              if res.returncode != 0:
+                  subprocess.run(
+                      ["git", "-C", str(dest), "fetch", "--no-tags", "origin", rev],
+                      check=True,
+                  )
+              subprocess.run(
+                  ["git", "-C", str(dest), "checkout", "--detach", "--quiet", "FETCH_HEAD"],
+                  check=True,
+              )
+              actual = subprocess.check_output(
+                  ["git", "-C", str(dest), "rev-parse", "HEAD"], text=True
+              ).strip()
+              if actual != rev:
+                  raise SystemExit(f"{dest}: HEAD {actual} != expected {rev}")
+              if (dest / ".gitmodules").is_file():
+                  sub = subprocess.run(
+                      ["git", "-C", str(dest), "submodule", "update", "--init", "--recursive", "--depth", "1"],
+                      check=False,
+                  )
+                  if sub.returncode != 0:
+                      subprocess.run(
+                          ["git", "-C", str(dest), "submodule", "update", "--init", "--recursive"],
+                          check=True,
+                      )
+              dirty = subprocess.check_output(
+                  ["git", "-C", str(dest), "status", "--porcelain"], text=True
+              ).strip()
+              if dirty:
+                  raise SystemExit(f"{dest}: working tree not clean after checkout")
+
+          clone_pinned("https://github.com/libretro/RetroArch", ra_rev, Path("work/RetroArch"))
+          clone_pinned(core_repo, core_rev, Path("work") / core)
+          PY
+      - name: Build core and pack verified KCT template
+        env:
+          CORE: ${{ matrix.core }}
+        run: |
+          set -euo pipefail
+          source_date_epoch=$(git log -1 --format=%ct)
+          if ! [[ "$source_date_epoch" =~ ^[1-9][0-9]*$ ]]; then
+            echo "error: invalid commit timestamp: $source_date_epoch" >&2
+            exit 1
+          fi
+          export SOURCE_DATE_EPOCH="$source_date_epoch"
+          # build_core.sh compiles the core and RetroArch ELF, then invokes pack_kct.py pack.
+          bash scripts/build_core.sh \
+            --core "$CORE" \
+            --ra-dir "$PWD/work/RetroArch" \
+            --core-dir "$PWD/work/$CORE" \
+            --out-dir "$PWD/out/$CORE" \
+            --jobs "$(nproc)"
+          python3 -I -B scripts/pack_kct.py verify "out/$CORE/$CORE.kct"
+          python3 -I -B scripts/pack_kct.py inspect "out/$CORE/$CORE.kct"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kct-${{ matrix.core }}
+          if-no-files-found: error
+          path: out/${{ matrix.core }}/${{ matrix.core }}.kct
+
+  manifest:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: kct-*
+          path: out
+          merge-multiple: true
+      - name: Verify all downloaded KCT templates
+        env:
+          MATRIX_JSON: ${{ needs.plan.outputs.matrix }}
+        run: |
+          python3 -I -B - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          expected = sorted(json.loads(os.environ["MATRIX_JSON"]))
+          out_dir = Path("out")
+          if not out_dir.is_dir():
+              raise SystemExit("out/ directory missing after artifact download")
+          entries = sorted(out_dir.iterdir(), key=lambda p: p.name)
+          if any(not p.is_file() for p in entries):
+              raise SystemExit(f"unexpected non-file entry under out/: {[p.name for p in entries]}")
+          found = [p.name for p in entries]
+          want = [f"{core}.kct" for core in expected]
+          if found != want:
+              raise SystemExit(f"out/ files {found!r} != planned {want!r}")
+          for name in want:
+              subprocess.run(
+                  [sys.executable, "-I", "-B", "scripts/pack_kct.py", "verify", str(out_dir / name)],
+                  check=True,
+              )
+          PY
+      - name: Build deterministic cores.index.tsv manifest
+        run: |
+          set -euo pipefail
+          ra_rev=$(tr -d '[:space:]' < patches/retroarch/BASE_COMMIT)
+          source_date_epoch=$(git log -1 --format=%ct)
+          if ! [[ "$source_date_epoch" =~ ^[1-9][0-9]*$ ]]; then
+            echo "error: invalid commit timestamp: $source_date_epoch" >&2
+            exit 1
+          fi
+          SOURCE_DATE_EPOCH="$source_date_epoch" python3 -I -B scripts/build_manifest.py \
+            --kct-dir out \
+            --cores-tsv cores.tsv \
+            --patches-dir patches/retroarch \
+            --ra-rev "$ra_rev" \
+            --out out/cores.index.tsv
+          cat out/cores.index.tsv
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cores-bundle
+          if-no-files-found: error
+          path: |
+            out/*.kct
+            out/cores.index.tsv
+
+  sign:
+    needs: manifest
+    if: inputs.publish == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    steps:
+      # The public key only; no build code runs here.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: cores.pub
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: cores-bundle
+          path: out
+      - name: Sign and verify cores.index.tsv
+        env:
+          CORES_SIGNING_KEY: ${{ secrets.CORES_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ ! -f cores.pub ]; then
+            echo "::error::cores.pub is missing from the repository root."
+            exit 1
+          fi
+          if [ ! -f out/cores.index.tsv ]; then
+            echo "::error::out/cores.index.tsv is missing from cores-bundle."
+            exit 1
+          fi
+          if [ -z "$CORES_SIGNING_KEY" ]; then
+            echo "::error::The CORES_SIGNING_KEY secret is missing, and consoles refuse unsigned manifests."
+            exit 1
+          fi
+          rm -f out/cores.index.tsv.sig
+          key="$RUNNER_TEMP/cores-signing.pem"
+          sig_part="$RUNNER_TEMP/cores.index.tsv.sig.part"
+          trap 'rm -f "$key" "$sig_part"' EXIT
+          (umask 077 && printf '%s\n' "$CORES_SIGNING_KEY" > "$key")
+          openssl pkeyutl -sign -inkey "$key" -rawin -in out/cores.index.tsv -out "$sig_part"
+          mv "$sig_part" out/cores.index.tsv.sig
+          if ! openssl pkeyutl -verify -pubin -inkey cores.pub -rawin -in out/cores.index.tsv -sigfile out/cores.index.tsv.sig; then
+            rm -f out/cores.index.tsv.sig
+            exit 1
+          fi
+          test "$(wc -c < out/cores.index.tsv.sig)" -eq 64
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cores-signature
+          if-no-files-found: error
+          path: out/cores.index.tsv.sig
+
+  publish:
+    needs: [manifest, sign]
+    if: inputs.publish == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # Checkout empties the workspace, so artifact downloads come after it.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: cores.pub
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: cores-bundle
+          path: out
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: cores-signature
+          path: out
+      - name: Validate tag, signature, and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RELEASE_TAG" ]; then
+            echo "::error::tag input is required when publish is true."
+            exit 1
+          fi
+          if ! [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || [[ "$RELEASE_TAG" == *".."* ]] || [[ "$RELEASE_TAG" == *. ]] || [[ "$RELEASE_TAG" == *.lock ]]; then
+            echo "::error::Invalid release tag: $RELEASE_TAG"
+            exit 1
+          fi
+          if [ ! -f cores.pub ] || [ ! -f out/cores.index.tsv ] || [ ! -f out/cores.index.tsv.sig ]; then
+            echo "::error::Missing cores.pub, out/cores.index.tsv, or out/cores.index.tsv.sig."
+            exit 1
+          fi
+          openssl pkeyutl -verify -pubin -inkey cores.pub -rawin -in out/cores.index.tsv -sigfile out/cores.index.tsv.sig
+          test "$(wc -c < out/cores.index.tsv.sig)" -eq 64
+          shopt -s nullglob
+          kct_files=(out/*.kct)
+          if [ "${#kct_files[@]}" -eq 0 ]; then
+            echo "::error::No .kct files found in out/."
+            exit 1
+          fi
+          for f in "${kct_files[@]}"; do
+            base=$(basename "$f")
+            if ! [[ "$base" =~ ^[a-z0-9_]+\.kct$ ]]; then
+              echo "::error::Unsafe .kct filename: $base"
+              exit 1
+            fi
+          done
+          notes="$RUNNER_TEMP/release-notes.md"
+          trap 'rm -f "$notes"' EXIT
+          python3 -I -B - "$RELEASE_TAG" "$GITHUB_SHA" "$notes" <<'PY'
+          import sys
+          from pathlib import Path
+
+          tag, sha, notes_path = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+          rows = [ln.split("\t") for ln in Path("out/cores.index.tsv").read_text(encoding="utf-8").splitlines()[1:]]
+          meta = {r[1]: r[2] for r in rows if r[0] == "meta"}
+          cores = [r for r in rows if r[0] == "core"]
+          lines = [
+              f"Signed KGB core templates for `{tag}` built from `{sha[:12]}` (RetroArch `{meta.get('ra_rev', '')[:12]}`).",
+              "",
+              "| Core | Version | Packed bytes | SHA-256 |",
+              "| --- | --- | --- | --- |",
+          ]
+          for r in cores:
+              lines.append(f"| `{r[1]}` | `{r[5]}` | `{r[4]}` | `{r[2]}` |")
+          notes_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+          gh release create "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "KGB Cores $RELEASE_TAG" \
+            --notes-file "$notes" \
+            "${kct_files[@]}" out/cores.index.tsv out/cores.index.tsv.sig
